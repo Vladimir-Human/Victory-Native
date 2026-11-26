@@ -107,6 +107,7 @@ for now.
 | `--console series-s` | The Series S profile: 1080p output, about 5 ms faster, a softer picture |
 | `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile; about 16 ms less card time) |
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
+| `VICTORY_LONGEST_STEP=0.25` | The game's clock keeps to the wall's below 15 fps (the title steps at most 1/15 s a frame, so cutscenes slowed and jumped back against their sound); 0.1, 0.125, 0.2 or 0.25 s |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
 | `VICTORY_BORDERLESS=1` | The window covers the primary display with no border or title bar (windowed borderless: the picture is stretched to it, the render size stays; `play.ps1 -Borderless`) |
 | `VICTORY_PORT_BVH_ARENA_WRITES=1` | Records CPU writes into private BVH arenas and refreshes them from the journal. Off by default. |
