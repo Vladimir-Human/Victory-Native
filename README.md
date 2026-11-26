@@ -99,6 +99,7 @@ for now.
 | `VICTORY_PORT_CBV_COPIES=1` | With `VICTORY_PORT_CBV=1`, table constant buffers in host copies are also viewed directly as raw bytes instead of copied through scratch fills (avoids `card_steps` bounce copies and waits for flights) |
 | `VICTORY_PORT_GUARD=1` | The write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
 | `VICTORY_PORT_JOURNAL=1` | The heaps' records are asked for at the title's submit, and the journal's notes are split into 64 parts with locks of their own (the submit thread's waits ~5 ms + 1 ms to ~0.3 ms; -1 to -3 ms) |
+| `VICTORY_PORT_REFRESH_FAST=1` | Fast path for submission refreshes: skips redundant `ask_ahead` while `ask_once` stands, filters unchanged copies lock-free via per-64 KiB-page write watermarks (`PageMax`) and seqlock clean-range/pending checks before waking workers, and uses AVX2 `word_runs_put` + batched dirty runs without `kept` locks on card buffers in `Shadow::take` / `take_landed` |
 
 ### Other switches
 

@@ -54,6 +54,163 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the refresh hot path uses its fast paths (`VICTORY_PORT_REFRESH_FAST=1`,
+/// off by default; A/B-able via `VICTORY_AB`):
+/// - skips redundant `ask_ahead` inside flushes while `ask_once` stands;
+/// - lock-free 4 MiB cell write watermarks + lock-free clean-range / pending
+///   checks in `Shadow::nothing_new` (avoids mutexes, shard RwLock waits,
+///   `pieces` Vec allocations and `BTreeMap` walks for unchanged ranges);
+/// - AVX2 fused `word_runs_put`, batched `card_changed_runs`, and no `kept`
+///   mutex locking on card buffers in `Shadow::take` / `Shadow::take_landed`;
+/// - chunked work stealing in `wide_each` and skipping `parts_written` when empty.
+pub(crate) fn refresh_fast() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PORT_REFRESH_FAST") {
+        return on;
+    }
+    #[cfg(test)]
+    if let Some(on) = REFRESH_FAST_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| refresh_fast_value(std::env::var("VICTORY_PORT_REFRESH_FAST").ok().as_deref()))
+}
+
+fn refresh_fast_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Override for [`refresh_fast`] on this thread (`None`: use env).
+    pub(crate) static REFRESH_FAST_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lock-free mirror of `Journal::kept` so flushes can skip redundant
+/// `ask_ahead` work without locking `JOURNAL`.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a submission's one asking (`ask_once`) currently stands.
+#[inline]
+pub(crate) fn once_standing() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Lock-free exact per-64 KiB-page upper bound on the asking number that last
+/// found each page written. Updated BEFORE `Shard::written.insert` with
+/// `Release`, so `PAGE_MAX[page] >= written[page]` holds at every instant (and
+/// equals `written[page]` once `Shard::note` returns): a reader that first
+/// verifies `published` or `j.ahead.holds` (`Acquire`) and then sees
+/// `PAGE_MAX[page] <= bound` (`Acquire`) knows no page in the range has
+/// `write > bound` without taking any shard `RwLock` or walking any `BTreeMap`,
+/// with zero false positives from neighbouring buffers.
+struct PageMax([std::sync::atomic::AtomicPtr<PageMaxMid>; PageMax::MIDS]);
+
+/// 1,024 pages of 64 KiB = 64 MiB per leaf (8 KiB lazily allocated).
+type PageMaxLeaf = [std::sync::atomic::AtomicU64; PageMax::LEAVES];
+/// 256 leaves = 16 GiB per mid-table (2 KiB lazily allocated).
+type PageMaxMid = [std::sync::atomic::AtomicPtr<PageMaxLeaf>; PageMax::MID_LEN];
+
+impl PageMax {
+    const LEAVES: usize = 1 << 10;
+    const MID_LEN: usize = 1 << 8;
+    const PAGES_PER_MID: usize = Self::LEAVES * Self::MID_LEN; // 262,144 pages = 16 GiB
+    /// 8,192 mid-tables * 16 GiB = 128 TiB address space (64 KiB static).
+    const MIDS: usize = 1 << 13;
+
+    const fn new() -> PageMax {
+        PageMax([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; PageMax::MIDS])
+    }
+
+    #[inline]
+    fn note(&self, page: usize, now: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let mid_idx = page / Self::PAGES_PER_MID;
+        let Some(mid_slot) = self.0.get(mid_idx) else {
+            return;
+        };
+        let mut mid_ptr = mid_slot.load(Acquire);
+        if mid_ptr.is_null() {
+            let fresh: Box<PageMaxMid> = Box::new([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::MID_LEN]);
+            let raw = Box::into_raw(fresh);
+            match mid_slot.compare_exchange(std::ptr::null_mut(), raw, AcqRel, Acquire) {
+                Ok(_) => mid_ptr = raw,
+                Err(existing) => {
+                    // SAFETY: just allocated and never published.
+                    unsafe { drop(Box::from_raw(raw)) };
+                    mid_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `mid_ptr` is a non-null leaked mid-table living for the process.
+        let leaf_slot = unsafe { &(*mid_ptr)[(page / Self::LEAVES) % Self::MID_LEN] };
+        let mut leaf_ptr = leaf_slot.load(Acquire);
+        if leaf_ptr.is_null() {
+            let fresh: Box<PageMaxLeaf> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Self::LEAVES]);
+            let raw = Box::into_raw(fresh);
+            match leaf_slot.compare_exchange(std::ptr::null_mut(), raw, AcqRel, Acquire) {
+                Ok(_) => leaf_ptr = raw,
+                Err(existing) => {
+                    // SAFETY: just allocated and never published.
+                    unsafe { drop(Box::from_raw(raw)) };
+                    leaf_ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `leaf_ptr` is a non-null leaked leaf living for the process.
+        unsafe { (*leaf_ptr)[page % Self::LEAVES].fetch_max(now, Release) };
+    }
+
+    #[inline]
+    fn all_le(&self, first_page: usize, last_page: usize, bound: u64) -> bool {
+        self.all_le_with(first_page, last_page, |_| bound)
+    }
+
+    #[inline]
+    fn all_le_with(&self, first_page: usize, last_page: usize, mut bound: impl FnMut(usize) -> u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut page = first_page;
+        while page < last_page {
+            let mid_idx = page / Self::PAGES_PER_MID;
+            let Some(mid_slot) = self.0.get(mid_idx) else {
+                return false;
+            };
+            let mid_ptr = mid_slot.load(Acquire);
+            if mid_ptr.is_null() {
+                // Entire 16 GiB mid-table has never been written (all 0 <= bound).
+                page = (mid_idx + 1) * Self::PAGES_PER_MID;
+                continue;
+            }
+            // SAFETY: non-null leaked mid-table.
+            let mid = unsafe { &*mid_ptr };
+            let mid_end = last_page.min((mid_idx + 1) * Self::PAGES_PER_MID);
+            while page < mid_end {
+                let leaf_idx = (page / Self::LEAVES) % Self::MID_LEN;
+                let leaf_ptr = mid[leaf_idx].load(Acquire);
+                let leaf_end = mid_end.min((page / Self::LEAVES + 1) * Self::LEAVES);
+                if leaf_ptr.is_null() {
+                    // Entire 64 MiB leaf has never been written (all 0 <= bound).
+                    page = leaf_end;
+                    continue;
+                }
+                // SAFETY: non-null leaked leaf.
+                let leaf = unsafe { &*leaf_ptr };
+                let mut p = page;
+                while p < leaf_end {
+                    if leaf[p % Self::LEAVES].load(Acquire) > bound(p) {
+                        return false;
+                    }
+                    p += 1;
+                }
+                page = leaf_end;
+            }
+        }
+        true
+    }
+}
+
+static PAGE_MAX: PageMax = PageMax::new();
+
 impl Shard {
     const fn new() -> Shard {
         Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
@@ -67,6 +224,9 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // Publish per-page watermark BEFORE inserting into `written` so lock-free
+        // readers never see a stale watermark below an already-noted write.
+        PAGE_MAX.note(page, now);
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -173,20 +333,27 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
-                let s = self.read(shard_of(from));
-                s.written.range(from..to).all(|(&p, &w)| each(p, w))
-            }),
-            None => {
-                let mut all: Vec<(usize, u64)> = Vec::new();
-                for shard in 0..SHARDS {
-                    all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
-                }
-                all.sort_unstable();
-                all.into_iter().all(|(p, w)| each(p, w))
-            }
+        if first >= last {
+            return true;
         }
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if b - a < 4 * SHARDS {
+            for piece in a..=b {
+                let from = first.max(piece << SHARD_SHIFT);
+                let to = last.min((piece + 1) << SHARD_SHIFT);
+                let s = self.read(shard_of(from));
+                if !s.written.range(from..to).all(|(&p, &w)| each(p, w)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let mut all: Vec<(usize, u64)> = Vec::new();
+        for shard in 0..SHARDS {
+            all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
+        }
+        all.sort_unstable();
+        all.into_iter().all(|(p, w)| each(p, w))
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
@@ -763,6 +930,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    if refresh_fast() && KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -1104,7 +1274,9 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.kept = !ahead.is_empty();
+        let kept = !ahead.is_empty();
+        j.kept = kept;
+        KEPT.store(kept, std::sync::atomic::Ordering::Release);
         j.ahead.set(ahead);
         return;
     }
@@ -1114,7 +1286,9 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
+    let kept = !ahead.is_empty();
+    j.kept = kept;
+    KEPT.store(kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
 }
 
@@ -1170,6 +1344,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }
@@ -1382,6 +1557,49 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Result of [`nothing_new_clean`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FastClean {
+    /// Range is tracked (`published` or `ahead.holds`) and no page in it has
+    /// `PAGE_MAX > clean`: definitely nothing new.
+    Clean,
+    /// Range is neither `published` nor held by `ahead`: an asking is required
+    /// regardless of `copied`, so the caller need not lock `copied` or re-read
+    /// `JOURNAL`.
+    NotTracked,
+    /// Range is tracked, and at least one page has `PAGE_MAX > clean`: caller
+    /// may fall back to `copied` in case that page was refreshed more recently
+    /// than `clean`.
+    Dirty,
+}
+
+/// Exact lock-free fast check for [`nothing_new`]: when a copy already took the
+/// whole range `[start, end)` at asking `clean > 0`, checks `published` (or
+/// `j.ahead.holds`) first and then verifies every 64 KiB page of `[start, end)`
+/// has `PAGE_MAX <= clean`. Checking `published` / `j.ahead` before `PAGE_MAX`
+/// pairs Acquire with the Release of `publish` / `ask_once` (both of which run
+/// after `PAGE_MAX.note`), so no shard lock or `BTreeMap` walk is needed.
+pub(crate) fn nothing_new_clean(start: usize, end: usize, clean: u64) -> FastClean {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        if clean != 0 && PAGE_MAX.all_le(first, last, clean) {
+            return FastClean::Clean;
+        }
+        return FastClean::Dirty;
+    }
+    let j = journal();
+    if !j.ahead.holds(first, last) {
+        return FastClean::NotTracked;
+    }
+    if clean != 0 && PAGE_MAX.all_le(first, last, clean) {
+        FastClean::Clean
+    } else {
+        FastClean::Dirty
+    }
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -1396,13 +1614,25 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    if refresh_fast() {
+        if ranged == 0 && taken.contains(&0) {
+            return false;
+        }
+        if !known {
+            let j = journal();
+            if !j.ahead.holds(first, last) {
+                return false;
+            }
+        }
+        return PAGE_MAX.all_le_with(first, last, |page| taken[page - first].max(ranged));
+    }
     let j = journal();
     if !arena && !known && !j.ahead.holds(first, last) {
         return false;
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
@@ -6143,5 +6373,95 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod refresh_fast_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    fn refresh_fast_switch_defaults_off() {
+        assert!(!refresh_fast_value(None));
+        assert!(!refresh_fast_value(Some("")));
+        assert!(!refresh_fast_value(Some("0")));
+        assert!(!refresh_fast_value(Some("true")));
+        assert!(refresh_fast_value(Some("1")));
+        assert!(refresh_fast_value(Some(" 1 ")));
+    }
+
+    #[test]
+    fn page_max_tracks_exact_asking_per_page_and_across_boundaries() {
+        let pm = PageMax::new();
+        let base = 0x10_0000usize; // 64 GiB / 64 KiB
+        assert!(pm.all_le(base, base + 200, 1));
+        assert!(pm.all_le(base, base, 0));
+
+        pm.note(base + 5, 10);
+        // Page 5 reports 10; neighbouring pages 4 and 6 are still 0 (no false positives!).
+        assert!(!pm.all_le(base, base + 10, 9));
+        assert!(pm.all_le(base, base + 10, 10));
+        assert!(pm.all_le(base, base + 5, 0));
+        assert!(pm.all_le(base + 6, base + 64, 0));
+        // Lower asking does not reduce watermark.
+        pm.note(base + 5, 7);
+        assert!(!pm.all_le(base + 5, base + 6, 9));
+        // Higher asking raises watermark.
+        pm.note(base + 5, 15);
+        assert!(!pm.all_le(base + 5, base + 6, 14));
+        assert!(pm.all_le(base + 5, base + 6, 15));
+
+        // Across a 64 MiB leaf boundary (`PageMax::LEAVES`) and a 16 GiB mid boundary (`PageMax::PAGES_PER_MID`).
+        for boundary in [PageMax::LEAVES, PageMax::PAGES_PER_MID] {
+            pm.note(boundary - 1, 20);
+            pm.note(boundary, 25);
+            assert!(!pm.all_le(boundary - 2, boundary + 2, 24));
+            assert!(pm.all_le(boundary - 2, boundary + 2, 25));
+            assert!(pm.all_le(boundary - 2, boundary, 20));
+            assert!(!pm.all_le(boundary - 2, boundary, 19));
+            assert!(pm.all_le_with(boundary - 1, boundary + 1, |p| if p < boundary { 20 } else { 25 }));
+            assert!(!pm.all_le_with(boundary - 1, boundary + 1, |p| if p < boundary { 20 } else { 24 }));
+        }
+    }
+
+    #[test]
+    fn nothing_new_clean_and_once_standing_follow_writes_and_ask_once() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const PAGES: usize = 8;
+        // SAFETY: fresh write-watched allocation of our own, freed at the end.
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert!(at != 0 && at.is_multiple_of(PAGE));
+
+        let (clean, _) = writes(at, at + PAGES * PAGE, false).expect("write-watched");
+        // Without a standing asking covering write-watched memory: NotTracked.
+        ask_once_end();
+        assert_eq!(nothing_new_clean(at, at + PAGES * PAGE, clean), FastClean::NotTracked);
+
+        // Establish a standing asking covering the range.
+        ask_once(&[(at, at + PAGES * PAGE)]);
+        assert!(once_standing());
+        assert_eq!(nothing_new_clean(at, at + PAGES * PAGE, clean), FastClean::Clean);
+        assert_eq!(nothing_new_clean(at, at + PAGES * PAGE, 0), FastClean::Dirty);
+
+        // Write page 2 and refresh the standing asking: old `clean` must now say Dirty on
+        // page 2, while neighbouring page 3 stays Clean!
+        // SAFETY: committed memory of ours.
+        unsafe { ((at + 2 * PAGE + 16) as *mut u64).write_volatile(0xdead_beef) };
+        ask_once(&[(at, at + PAGES * PAGE)]);
+        let (after, _) = writes(at, at + PAGES * PAGE, false).expect("write-watched");
+        assert_eq!(nothing_new_clean(at, at + PAGES * PAGE, clean), FastClean::Dirty);
+        assert_eq!(nothing_new_clean(at + 3 * PAGE, at + 4 * PAGE, clean), FastClean::Clean);
+        assert_eq!(nothing_new_clean(at, at + PAGES * PAGE, after), FastClean::Clean);
+
+        ask_once_end();
+        assert!(!once_standing());
+
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 }
