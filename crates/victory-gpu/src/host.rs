@@ -2462,6 +2462,9 @@ struct Deferred {
     textures: std::collections::HashSet<usize>,
     /// Builder writes and small-buffer copy-backs requested since the last reset.
     builder_memory: std::collections::HashSet<BuilderMemoryUse>,
+    /// (fxceless 19a45d1) The last card-written source copied into each
+    /// aliased host texture in this list (`crate::texture::alias`).
+    texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -7587,6 +7590,15 @@ impl HostList {
     /// Whether this recording first requests this builder operation and byte address.
     pub(crate) fn first_builder_memory_use(&self, key: BuilderMemoryUse) -> bool {
         self.deferred().first_builder_memory_use(key)
+    }
+
+    /// (fxceless 19a45d1) Whether `source` is not the last card-written
+    /// texture copied into the aliased host texture `view` in this list (and
+    /// notes it as that now).
+    pub(crate) fn alias_source_changed(&self, view: &ID3D12Resource, source: &ID3D12Resource) -> bool {
+        let view = view.as_raw() as usize;
+        let source = source.as_raw() as usize;
+        self.deferred().texture_aliases.insert(view, source) != Some(source)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
