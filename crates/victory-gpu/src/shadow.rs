@@ -103,6 +103,11 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// Per-64 KiB-page bitmap of pages opened for raw-address shader stores
+    /// (`VICTORY_PORT_KEEP_STORES_PAGE=1`). Allocated lazily only for title
+    /// buffers opened by `crate::memory`; `None` for arenas/directory (which
+    /// always keep all pages in `changes_only` mode).
+    changes_only_pages: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -2158,6 +2163,47 @@ pub(crate) fn send_stats() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
 }
 
+/// Whether `keep_stores` on title buffers opened for raw-address BVH builder
+/// writes is tracked per 64 KiB page (`VICTORY_PORT_KEEP_STORES_PAGE=1`, off
+/// by default; live-A/B-able via `VICTORY_AB=<s>,VICTORY_PORT_KEEP_STORES_PAGE`).
+///
+/// With the switch on, only the 64 KiB pages opened by `crate::memory::opens`
+/// dword-diff into micro-runs; ordinary CPU-written pages of the same buffer
+/// (such as the 64 MiB heap where the builder's scratch shares a buffer with
+/// CPU-written geometry/instance data) copy whole via `Shadow::copy`.
+/// Arenas and the directory (`by_address`) have no per-page bitmap and stay
+/// whole-copy `changes_only`.
+pub(crate) fn keep_stores_page() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PORT_KEEP_STORES_PAGE") {
+        return on;
+    }
+    #[cfg(test)]
+    if let Some(on) = KEEP_STORES_PAGE_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| keep_stores_page_value(std::env::var("VICTORY_PORT_KEEP_STORES_PAGE").ok().as_deref()))
+}
+
+fn keep_stores_page_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEEP_STORES_PAGE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bytes copied whole on non-builder pages (`[0]`) vs bytes dword-diffed on
+/// builder-opened pages (`[1]`) of buffers with per-page `keep_stores`.
+static KEEP_STORES_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`KEEP_STORES_STATS`], taken.
+pub(crate) fn keep_stores_stats() -> [u64; 2] {
+    [0, 1].map(|i| KEEP_STORES_STATS[i].swap(0, Ordering::Relaxed))
+}
+
 /// Whether what shaders wrote goes into title memory run by run
 /// ([`put_changed`]; on by default, `VICTORY_EXACT_BACK=0` writes the whole
 /// stretch from the first changed byte to the last, as before).
@@ -3266,6 +3312,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            changes_only_pages: std::sync::OnceLock::new(),
             mapped: false,
             place: None,
         }
@@ -4446,16 +4493,41 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
-        thread_local! {
-            /// A page of title memory, as read.
-            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Acquire) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
         };
+        if keep_stores_page() && !send_changed() && self.changes_only_pages.get().is_some() {
+            let mut at = from;
+            while at < to {
+                let first_diff = self.page_keeps_stores(at / PAGE);
+                let mut end = ((at / PAGE + 1) * PAGE).min(to);
+                while end < to && self.page_keeps_stores(end / PAGE) == first_diff {
+                    end = ((end / PAGE + 1) * PAGE).min(to);
+                }
+                if first_diff {
+                    KEEP_STORES_STATS[1].fetch_add((end - at) as u64, Ordering::Relaxed);
+                    self.take_diff(card, at, end, known);
+                } else {
+                    KEEP_STORES_STATS[0].fetch_add((end - at) as u64, Ordering::Relaxed);
+                    self.copy(at, end);
+                }
+                at = end;
+            }
+            return to - from;
+        }
+        self.take_diff(card, from, to, known)
+    }
+
+    /// Dword-diffing refresh of `[from, to)` into a card copy's CPU side,
+    /// sending up only the dwords that differ from what the copy held.
+    fn take_diff(&self, card: &Card, from: usize, to: usize, known: bool) -> usize {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         let fast = crate::watch::refresh_fast() && !crate::host::upcheck::on();
@@ -4546,8 +4618,49 @@ impl Shadow {
 
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
+    #[allow(dead_code)]
     pub(crate) fn keep_stores(&self) {
-        self.changes_only.store(true, Ordering::Relaxed);
+        self.changes_only.store(true, Ordering::Release);
+    }
+
+    /// Shaders store by raw address into `[address, address + len)` of this
+    /// title buffer: marks those 64 KiB pages in `changes_only_pages` (for
+    /// `VICTORY_PORT_KEEP_STORES_PAGE=1`) and sets `changes_only` for whole-
+    /// buffer fallback / A/B parity. Returns how many pages were newly marked.
+    pub(crate) fn keep_stores_range(&self, address: u64, len: u64) -> usize {
+        self.changes_only.store(true, Ordering::Release);
+        let buf_end = self.start.saturating_add(self.len);
+        let from = address.clamp(self.start, buf_end);
+        let to = address.saturating_add(len).clamp(from, buf_end);
+        if from >= to {
+            return 0;
+        }
+        let base_page = (self.start as usize) / PAGE;
+        let total_pages = (buf_end as usize).div_ceil(PAGE) - base_page;
+        let bits = self.changes_only_pages.get_or_init(|| {
+            (0..total_pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice()
+        });
+        let first = (from as usize) / PAGE - base_page;
+        let last = ((to as usize).div_ceil(PAGE) - base_page).min(total_pages);
+        let mut added = 0usize;
+        for p in first..last {
+            let mask = 1u64 << (p % 64);
+            if bits[p / 64].fetch_or(mask, Ordering::Release) & mask == 0 {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Whether 64 KiB title page `page` of this copy requires dword-diffing.
+    fn page_keeps_stores(&self, page: usize) -> bool {
+        let Some(bits) = self.changes_only_pages.get() else {
+            return self.changes_only.load(Ordering::Acquire);
+        };
+        let Some(idx) = page.checked_sub(self.start as usize / PAGE) else {
+            return false;
+        };
+        bits.get(idx / 64).is_some_and(|w| (w.load(Ordering::Acquire) >> (idx % 64)) & 1 != 0)
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -6310,6 +6423,119 @@ mod refresh_fast_tests {
         crate::watch::ask_once_end();
         // SAFETY: our allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod keep_stores_page_tests {
+    use super::{KEEP_STORES_PAGE_IN_TEST, PAGE, Shadow, joined, keep_stores_page_value};
+
+    #[test]
+    fn keep_stores_page_switch_defaults_off() {
+        assert!(!keep_stores_page_value(None));
+        assert!(!keep_stores_page_value(Some("")));
+        assert!(!keep_stores_page_value(Some("0")));
+        assert!(!keep_stores_page_value(Some("true")));
+        assert!(keep_stores_page_value(Some("1")));
+        assert!(keep_stores_page_value(Some(" 1 ")));
+    }
+
+    #[test]
+    fn per_page_keep_stores_copies_plain_pages_whole_and_diffs_builder_pages() {
+        const PAGES: usize = 8;
+        const LEN: usize = PAGES * PAGE;
+        let room = vec![0x11u8; LEN + PAGE];
+        let title_at = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        // SAFETY: `LEN` bytes inside `room`.
+        let title = unsafe { std::slice::from_raw_parts_mut(title_at as *mut u8, LEN) };
+        // Scatter 10 dword changes in every page (offset +64 so runs don't touch page edges).
+        for p in 0..PAGES {
+            for r in 0..10 {
+                title[p * PAGE + 64 + r * 256] ^= 0x55;
+            }
+        }
+
+        // Mark only pages [2..4) as builder-opened via `keep_stores_range`.
+        let mut side_off = vec![0x11u8; LEN];
+        let mut side_on = vec![0x11u8; LEN];
+        let copy_off = Shadow::unbacked(title_at as u64, side_off.as_mut_ptr(), LEN as u64, true);
+        let copy_on = Shadow::unbacked(title_at as u64, side_on.as_mut_ptr(), LEN as u64, true);
+        assert_eq!(copy_off.keep_stores_range((title_at + 2 * PAGE) as u64, (2 * PAGE) as u64), 2);
+        assert_eq!(copy_off.keep_stores_range((title_at + 2 * PAGE) as u64, (2 * PAGE) as u64), 0);
+        assert_eq!(copy_on.keep_stores_range((title_at + 2 * PAGE) as u64, (2 * PAGE) as u64), 2);
+
+        // OFF: whole buffer dword-diffs -> 80 scattered 4-byte runs across all 8 pages.
+        KEEP_STORES_PAGE_IN_TEST.set(Some(false));
+        copy_off.take(title_at, title_at + LEN, true);
+        let dirty_off = joined(copy_off.take_dirty());
+        assert_eq!(dirty_off.len(), 80);
+
+        // ON: pages [0..2) copy whole (1 run), pages [2..4) dword-diff (20 runs),
+        // pages [4..8) copy whole (1 run) -> 22 runs total; held bytes bit-identical!
+        KEEP_STORES_PAGE_IN_TEST.set(Some(true));
+        copy_on.take(title_at, title_at + LEN, true);
+        KEEP_STORES_PAGE_IN_TEST.set(None);
+        assert_eq!(side_off, side_on);
+        let mut dirty_on = copy_on.take_dirty();
+        dirty_on.sort_unstable();
+        let dirty_on = joined(dirty_on);
+        assert_eq!(dirty_on.len(), 22);
+        assert_eq!(dirty_on[0], (0, 2 * PAGE));
+        assert_eq!(*dirty_on.last().unwrap(), (4 * PAGE, 8 * PAGE));
+        // Every run inside pages [2..4) must be exact 4-byte dword changes (never touching untouched dwords).
+        let builder_runs: Vec<_> = dirty_on[1..dirty_on.len() - 1].to_vec();
+        assert_eq!(builder_runs.len(), 20);
+        assert!(builder_runs.iter().all(|&(a, b)| a >= 2 * PAGE && b <= 4 * PAGE && b - a == 4));
+
+        // Arenas / directory (`keep_stores()` without `keep_stores_range`): still diff all pages even when ON.
+        let mut side_arena = vec![0x11u8; LEN];
+        let arena = Shadow::unbacked(title_at as u64, side_arena.as_mut_ptr(), LEN as u64, true);
+        arena.keep_stores();
+        KEEP_STORES_PAGE_IN_TEST.set(Some(true));
+        arena.take(title_at, title_at + LEN, true);
+        KEEP_STORES_PAGE_IN_TEST.set(None);
+        assert_eq!(joined(arena.take_dirty()).len(), 80);
+        drop(room);
+    }
+
+    /// CPU micro-benchmark modelling `0x100b620000` (224 dirty 64 KiB pages = 14 MiB,
+    /// 43,904 scattered dword changes, 16 builder-opened pages = 1 MiB vs 208 plain pages = 13 MiB).
+    #[test]
+    #[ignore]
+    fn bench_keep_stores_page() {
+        const PAGES: usize = 224;
+        const LEN: usize = PAGES * PAGE;
+        let room = vec![0x11u8; LEN + PAGE];
+        let title_at = (room.as_ptr() as usize).next_multiple_of(PAGE);
+        // SAFETY: `LEN` bytes inside `room`.
+        let title = unsafe { std::slice::from_raw_parts_mut(title_at as *mut u8, LEN) };
+        let mut side = vec![0x11u8; LEN];
+        for p in 0..PAGES {
+            for r in 0..196 {
+                title[p * PAGE + r * 320] ^= 0x55;
+            }
+        }
+        let copy = Shadow::unbacked(title_at as u64, side.as_mut_ptr(), LEN as u64, true);
+        // 16 builder-opened pages (1 MiB) out of 224 dirty pages (14 MiB).
+        copy.keep_stores_range((title_at + 100 * PAGE) as u64, (16 * PAGE) as u64);
+        for (label, flag) in [("OFF (whole-buffer diff)", false), ("ON  (per-page keep_stores)", true)] {
+            KEEP_STORES_PAGE_IN_TEST.set(Some(flag));
+            let mut times = Vec::new();
+            let mut runs_n = 0usize;
+            for _ in 0..8 {
+                side.fill(0x11);
+                let _ = copy.take_dirty();
+                let t = std::time::Instant::now();
+                copy.take(title_at, title_at + LEN, true);
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                runs_n = copy.take_dirty().len();
+            }
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            let best = times.iter().copied().fold(f64::MAX, f64::min);
+            println!("keep_stores 14 MiB ({runs_n} dirty runs) single-thread [{label}]: mean {mean:.2} ms, best {best:.2} ms");
+        }
+        KEEP_STORES_PAGE_IN_TEST.set(None);
+        drop(room);
     }
 }
 
