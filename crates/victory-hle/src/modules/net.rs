@@ -128,21 +128,43 @@ fn raw_ip(addr: *const c_char, len: i32, kind: i32) -> Option<IpAddr> {
     }
 }
 
-fn loopback(ip: IpAddr) -> bool {
-    ip.to_canonical().is_loopback()
+fn lan_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_NET_LAN").is_some_and(|v| v == "1"));
+    *ON
 }
 
-/// `localhost` or a loopback literal (bracketed IPv6 too).
-fn loopback_name(name: &str) -> bool {
+fn allowed_ip(ip: IpAddr, lan: bool) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || (lan && (v4.is_private() || v4.is_link_local()))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (lan && (v6.is_unicast_link_local() || v6.is_unique_local()))
+        }
+    }
+}
+
+fn loopback(ip: IpAddr) -> bool {
+    allowed_ip(ip, lan_enabled())
+}
+
+/// `localhost` or an allowed IP literal (bracketed IPv6 too).
+fn allowed_name(name: &str, lan: bool) -> bool {
     let bare = name.trim_start_matches('[').trim_end_matches(']');
-    bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(loopback)
+    bare.eq_ignore_ascii_case("localhost") || bare.parse().is_ok_and(|ip| allowed_ip(ip, lan))
+}
+
+fn loopback_name(name: &str) -> bool {
+    allowed_name(name, lan_enabled())
 }
 
 fn shown(addr: Option<impl ToString>) -> String {
     addr.map_or_else(|| "not an IP address".into(), |a| a.to_string())
 }
 
-/// True for a loopback `sockaddr`; otherwise logs it and sets
+/// True for an allowed `sockaddr`; otherwise logs it and sets
 /// `WSAENETUNREACH`. Other address families count as off the machine.
 fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
     match socket_addr(addr, len) {
@@ -155,12 +177,12 @@ fn reachable(what: &'static str, addr: *const u8, len: i32) -> bool {
     }
 }
 
-/// Connecting by name: only to loopback. A name would need a lookup
+/// Connecting by name: only to allowed addresses. A name would need a lookup
 /// (`WSAHOST_NOT_FOUND`), an address a route (`WSAENETUNREACH`).
 fn reachable_name(name: Option<String>) -> bool {
     match name {
         Some(name) if !loopback_name(&name) => {
-            let literal = name.parse::<IpAddr>().is_ok();
+            let literal = name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok();
             once("network connect blocked", name);
             wsa_error(if literal {
                 WSAENETUNREACH
@@ -181,7 +203,7 @@ fn resolvable(name: Option<String>) -> bool {
         Some(name)
             if !(name.is_empty()
                 || name.eq_ignore_ascii_case("localhost")
-                || name.parse::<IpAddr>().is_ok()) =>
+                || name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok()) =>
         {
             once("network name lookup blocked", name);
             wsa_error(WSAHOST_NOT_FOUND);
@@ -191,7 +213,7 @@ fn resolvable(name: Option<String>) -> bool {
     }
 }
 
-/// Reverse lookups ask DNS unless the address is loopback.
+/// Reverse lookups ask DNS unless the address is allowed locally.
 fn reverse_resolvable(ip: Option<IpAddr>) -> bool {
     match ip {
         Some(ip) if loopback(ip) => true,
@@ -517,6 +539,7 @@ pub extern "system" fn bind(s: Socket, name: *const u8, len: i32) -> i32 {
     let host_bind = host!("ws2_32.dll", "bind": extern "system" fn(Socket, *const u8, i32) -> i32);
     match socket_addr(name, len) {
         Some(a) if loopback(a.ip()) => host_bind(s, name, len),
+        Some(a) if a.ip().is_unspecified() && lan_enabled() => host_bind(s, name, len),
         Some(a) if a.ip().is_unspecified() => {
             once("network bind narrowed to loopback", a.to_string());
             // SAFETY: `socket_addr` checked `len` readable bytes.
@@ -1118,5 +1141,41 @@ mod tests {
             }
             assert!(present, "{dll} lacks {}", e.name);
         }
+    }
+
+    #[test]
+    fn lan_mode_allows_private_subnets_only_when_enabled() {
+        let lan_ips: &[IpAddr] = &[
+            "10.0.0.1".parse().unwrap(),
+            "172.16.0.1".parse().unwrap(),
+            "172.31.255.254".parse().unwrap(),
+            "192.168.1.50".parse().unwrap(),
+            "169.254.1.1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "fd00::1".parse().unwrap(),
+            "::ffff:192.168.1.50".parse().unwrap(),
+        ];
+        let wan_ips: &[IpAddr] = &[
+            "192.0.2.1".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "172.32.0.1".parse().unwrap(),
+            "2606:4700:4700::1111".parse().unwrap(),
+        ];
+
+        for &ip in lan_ips {
+            assert!(!allowed_ip(ip, false), "{ip} must be blocked by default");
+            assert!(allowed_ip(ip, true), "{ip} must be allowed when VICTORY_NET_LAN=1");
+        }
+        for &ip in wan_ips {
+            assert!(!allowed_ip(ip, false), "{ip} must be blocked by default");
+            assert!(!allowed_ip(ip, true), "{ip} must remain blocked in LAN mode");
+        }
+
+        assert!(allowed_name("localhost", false));
+        assert!(allowed_name("[::1]", false));
+        assert!(!allowed_name("192.168.1.50", false));
+        assert!(allowed_name("192.168.1.50", true));
+        assert!(allowed_name("[fe80::1]", true));
+        assert!(!allowed_name("example.com", true));
     }
 }
