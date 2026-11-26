@@ -47,7 +47,37 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || MANUAL_FRAME.load(std::sync::atomic::Ordering::Relaxed) == n
+        || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+static MANUAL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn manual_capture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_CAPTURE_MANUAL"))
+}
+
+/// F9 arms one capture of the next frame, while the game's window is focused.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn arm_manual(frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F9};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    if !manual_capture() || MANUAL_FRAME.load(Relaxed) != u64::MAX {
+        return;
+    }
+    let mut process = 0;
+    // SAFETY: window and keyboard queries; process is a valid output pointer.
+    let pressed = unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+        GetAsyncKeyState(i32::from(VK_F9)) < 0
+    };
+    if pressed && process == std::process::id() {
+        MANUAL_FRAME.store(frame + 1, Relaxed);
+        tracing::info!(frame = frame + 1, "manual render capture armed");
+    }
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -152,7 +182,7 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some() && ((!manual_capture() && n.is_power_of_two()) || listed(n) || before_world || in_world)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.

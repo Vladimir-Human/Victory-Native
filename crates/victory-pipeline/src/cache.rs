@@ -13,10 +13,15 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::with_prefix(converter, &[], input)
+    }
+
+    fn with_prefix(converter: &dyn Converter, prefix: &[u8], input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
+        h.update(prefix);
         h.update(input);
         CacheKey(h.finalize())
     }
@@ -48,14 +53,31 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, input);
+        self.get_or_convert_prefixed(converter, &[], input)
+    }
+
+    /// As `get_or_convert` with the prefix prepended to the input. Existing
+    /// entries use the same key, and cache hits never join the two slices.
+    pub fn get_or_convert_prefixed(
+        &self,
+        converter: &dyn Converter,
+        prefix: &[u8],
+        input: &[u8],
+    ) -> Result<PathBuf> {
+        let key = CacheKey::with_prefix(converter, prefix, input);
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
-        let output = converter
-            .convert(input)
+        let joined;
+        let input = if prefix.is_empty() {
+            input
+        } else {
+            joined = [prefix, input].concat();
+            &joined
+        };
+        let output = converter.convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -135,6 +157,24 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn prefixed_input_reuses_the_existing_cache_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let old = cache.get_or_convert(&conv, b"build:shader").unwrap();
+        let hit = cache.get_or_convert_prefixed(&conv, b"build:", b"shader").unwrap();
+        assert_eq!(old, hit);
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+
+        let cold = cache.get_or_convert_prefixed(&conv, b"new:", b"shader").unwrap();
+        assert_eq!(cold, cache.path_for(&CacheKey::new(&conv, b"new:shader")));
+        assert_eq!(std::fs::read(cold).unwrap(), b"NEW:SHADER");
     }
 
     #[test]

@@ -2,15 +2,17 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Build        target\diag (the default, the build all measurements are of) or target\release
+# -Build        target\diag (default), target\release, target\diag-hdd, or target\diag-capture
+# -ConsoleProfile  series-x (default) or series-s.
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
-    [ValidateSet('diag', 'release')][string]$Build = 'diag',
-    [hashtable]$More = @{}
+    [ValidateSet('diag', 'release', 'diag-hdd', 'diag-capture')][string]$Build = 'diag',
+    [hashtable]$More = @{},
+    [ValidateSet('series-x', 'series-s')][string]$ConsoleProfile = 'series-x'
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -42,4 +44,14 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+try {
+    # In Windows PowerShell, redirected native stderr can become error
+    # records even when Victory only logs an informational message.
+    $ErrorActionPreference = 'Continue'
+    & $victory run $Exe --console $ConsoleProfile --execute 2>&1 |
+        ForEach-Object { $_.ToString() }
+    $code = $LASTEXITCODE
+} finally {
+    Pop-Location
+}
+exit $code

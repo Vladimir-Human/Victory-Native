@@ -225,7 +225,6 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         source,
@@ -234,7 +233,7 @@ fn cached_by(
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_prefixed(&converter, build, container)
             .map_err(|e| format!("{e:#}"))?;
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);

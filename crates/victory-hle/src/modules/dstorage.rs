@@ -312,6 +312,24 @@ impl Io {
     const DEFAULT: Io = Io::Handles;
 }
 
+fn limit_workers(requested: Option<&str>, available: usize) -> usize {
+    requested
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .map_or(available, |count| count.min(available))
+}
+
+/// `VICTORY_DSTORAGE_WORKERS` caps concurrency on seek-bound storage.
+/// With no cap, keep the existing parallel path.
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let requested = std::env::var("VICTORY_DSTORAGE_WORKERS").ok();
+        limit_workers(requested.as_deref(), available)
+    })
+}
+
 /// A file as the workers read it: the handle the title opened, and those
 /// made from it when a worker first reads.
 struct Files {
@@ -322,7 +340,7 @@ struct Files {
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -628,7 +646,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -637,7 +655,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, limit = workers, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -801,7 +819,7 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Counts a finished request; every 5 s a debug line sums them up.
+    /// Counts a finished request; every 5 s a log entry sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
         let (requests, bytes, busy) = &mut self.done;
         *requests += 1;
@@ -816,7 +834,7 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
@@ -2120,6 +2138,15 @@ mod tests {
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
+    }
+
+    #[test]
+    fn worker_limit_keeps_the_default_and_clips_positive_overrides() {
+        assert_eq!(limit_workers(None, 12), 12);
+        assert_eq!(limit_workers(Some("4"), 12), 4);
+        assert_eq!(limit_workers(Some(" 4 "), 2), 2);
+        assert_eq!(limit_workers(Some("0"), 12), 12);
+        assert_eq!(limit_workers(Some("bad"), 12), 12);
     }
 
     /// What ways of reading a file give, at `VICTORY_BENCH_FILE` (a file of
