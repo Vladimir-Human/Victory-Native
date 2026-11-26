@@ -2446,6 +2446,8 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    #[cfg(feature = "diagnostics")]
+    write_pipeline: String,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
@@ -3029,6 +3031,46 @@ static BLAME: Mutex<Option<std::collections::HashMap<Blamed, (u64, u64, usize)>>
 /// What the wait that comes next is for, and why not on the card.
 #[cfg(feature = "diagnostics")]
 static BLAMED: Mutex<(Option<(Blamed, usize)>, &'static str)> = Mutex::new((None, ""));
+
+// CPU-side provenance for large declared GPU writes, for comparison with the
+// existing copy-back counters. This observes declarations, not executed stores.
+#[cfg(feature = "diagnostics")]
+fn write_origins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WRITE_ORIGINS"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_write_origin(
+    shadow: &crate::shadow::Shadow,
+    address: usize,
+    len: usize,
+    pipeline: &str,
+    source: &std::panic::Location<'static>,
+) {
+    const LIMIT: usize = 16_384;
+    type Origin = (usize, usize, &'static str, u32, String);
+    static SEEN: Mutex<Option<std::collections::HashSet<Origin>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() == LIMIT {
+        return;
+    }
+    if seen.insert((address, len, source.file(), source.line(), pipeline.to_owned())) {
+        let (start, size) = shadow.span();
+        tracing::info!(
+            range = format_args!("{address:#x}+{len:#x}"),
+            copy = format_args!("{start:#x}+{size:#x}"),
+            on_card = shadow.carded(),
+            origin = %source,
+            pipeline,
+            "large GPU write declaration"
+        );
+        if seen.len() == LIMIT {
+            tracing::info!(LIMIT, "large GPU write declaration census reached its limit");
+        }
+    }
+}
 
 /// Diagnostics: shader writes declared over a megabyte or more: the range
 /// (from, to) and what declares it ([`wide_write`]): how often, and its
@@ -7102,6 +7144,11 @@ impl HostList {
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
+            #[cfg(feature = "diagnostics")]
+            if write_origins() {
+                deferred.write_pipeline.clear();
+                deferred.write_pipeline.push_str(name);
+            }
             if !deferred.bound.insert(pso.as_raw() as usize) {
                 return;
             }
@@ -7199,6 +7246,7 @@ impl HostList {
     /// Declared once until the list next writes title memory (but with
     /// `VICTORY_DECLARE_ONCE=0`): the dispatches of a frame declared the
     /// same ranges thousands of times, each a step of its own.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn defer_gpu_write(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
@@ -7206,6 +7254,10 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        #[cfg(feature = "diagnostics")]
+        if len >= 1 << 20 && write_origins() {
+            note_write_origin(shadow, address, len, &deferred.write_pipeline, std::panic::Location::caller());
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
