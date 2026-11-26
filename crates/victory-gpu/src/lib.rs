@@ -105,6 +105,8 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod access_probe;
 #[cfg(windows)]
 mod texback;
 

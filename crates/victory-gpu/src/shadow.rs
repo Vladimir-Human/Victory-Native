@@ -3300,6 +3300,8 @@ impl Shadow {
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        crate::access_probe::open(address, len, true, false);
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -3626,6 +3628,10 @@ impl Shadow {
             pending.retain(|r| free.binary_search(r).is_err());
         } else {
             pending.retain(|r| !ranges.contains(r));
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.card.is_none() {
+            crate::access_probe::landed(ranges, &pending);
         }
         if !pending.is_empty() || self.card.is_some() {
             return;
