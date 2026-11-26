@@ -99,6 +99,20 @@ const AGAIN: u64 = 8;
 /// From a root view; from one that is written (a structure being built).
 const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
+
+/// Bytes marked per `opens(address)` call in per-page `keep_stores`
+/// (`VICTORY_PORT_KEEP_STORES_SPAN_MB`, default `4` MiB = [`BUILT`], clamped to
+/// at least 1 MiB).
+fn keep_stores_span() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| keep_stores_span_value(std::env::var("VICTORY_PORT_KEEP_STORES_SPAN_MB").ok().as_deref()))
+}
+
+fn keep_stores_span_value(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb >= 1)
+        .map_or(BUILT, |mb| mb.saturating_mul(1 << 20))
+}
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
 /// Pages taken from the faults, of one frame and in all, at most: a ray in a
@@ -176,6 +190,9 @@ struct Memory {
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
+    /// Per opened title buffer (`copy` index): `(min_offset, max_offset_end, opens_calls, marked_pages)`
+    /// for diagnostics and per-page `keep_stores` tracking.
+    opened_ranges: HashMap<usize, (u64, u64, u64, usize)>,
     /// Pages taken from faults.
     faulted: usize,
     /// Per host view heap (by address): the first slot of its run, and how
@@ -256,6 +273,7 @@ impl Memory {
             packed_sweep: 0,
             free: Vec::new(),
             open: Default::default(),
+            opened_ranges: HashMap::new(),
             faulted: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
@@ -476,15 +494,28 @@ impl Memory {
         let Some(n) = self.map(address / PAGE).then(|| self.copy_of(address / PAGE)).flatten() else {
             return;
         };
-        if self.pages.contains_key(&(address / PAGE)) || !self.open.insert(n) {
+        if self.pages.contains_key(&(address / PAGE)) {
             return;
         }
-        // (Its pages hold what the CPU writes beside the builder's scratch.)
-        self.copies[n].keep_stores();
         let (first, len) = self.copies[n].span();
+        let span = keep_stores_span().min(first.saturating_add(len).saturating_sub(address));
+        let newly_marked = self.copies[n].keep_stores_range(address, span);
+        let off = address.saturating_sub(first);
+        let end_off = off.saturating_add(span).min(len);
+        let entry = self.opened_ranges.entry(n).or_insert((u64::MAX, 0, 0, 0));
+        entry.0 = entry.0.min(off);
+        entry.1 = entry.1.max(end_off);
+        entry.2 += 1;
+        entry.3 += newly_marked;
+        if !self.open.insert(n) {
+            return;
+        }
         tracing::info!(
             start = format_args!("{first:#x}"),
             len,
+            first_address = format_args!("{address:#x}"),
+            span_mb = span >> 20,
+            per_page = crate::shadow::keep_stores_page(),
             "title memory by address: the structure builder may store in a title buffer"
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
@@ -812,6 +843,26 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        if !self.opened_ranges.is_empty() {
+            let [plain_b, diff_b] = crate::shadow::keep_stores_stats();
+            let summary: Vec<String> = self
+                .opened_ranges
+                .iter()
+                .map(|(&n, &(lo, hi, calls, pages))| {
+                    let (start, len) = self.copies[n].span();
+                    let total = (start + len).div_ceil(PAGE) - start / PAGE;
+                    format!("{start:#x}+{len:#x}: {pages}/{total} pages [{lo:#x}..{hi:#x}] ({calls} opens)")
+                })
+                .collect();
+            tracing::info!(
+                per_page = crate::shadow::keep_stores_page(),
+                span_mb = keep_stores_span() >> 20,
+                plain_mb_per_frame = format_args!("{:.2}", plain_b as f64 / (1 << 20) as f64 / frames),
+                diff_mb_per_frame = format_args!("{:.2}", diff_b as f64 / (1 << 20) as f64 / frames),
+                buffers = ?summary,
+                "title memory by address: per-page keep_stores (VICTORY_PORT_KEEP_STORES_PAGE)"
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -1333,5 +1384,15 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn keep_stores_span_defaults_to_built_and_parses_mb() {
+        assert_eq!(keep_stores_span_value(None), BUILT);
+        assert_eq!(keep_stores_span_value(Some("")), BUILT);
+        assert_eq!(keep_stores_span_value(Some("0")), BUILT);
+        assert_eq!(keep_stores_span_value(Some("abc")), BUILT);
+        assert_eq!(keep_stores_span_value(Some("1")), 1 << 20);
+        assert_eq!(keep_stores_span_value(Some(" 8 ")), 8 << 20);
     }
 }
