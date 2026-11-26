@@ -767,8 +767,13 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not resident, not
+        // zeroed. The runtime makes memory not resident and then resident
+        // itself (`host::not_resident`, VICTORY_WAIT_RESIDENT, on since
+        // 2026-11-25); a replay makes none resident, so memory made so was
+        // never mapped, and the first copy of a capture's contents into it
+        // page-faulted and hung the card.
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
