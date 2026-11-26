@@ -3157,6 +3157,7 @@ fn blamed(why: usize, us: u64) {
 /// For the frame-rate line: the five that waited longest.
 #[cfg(feature = "diagnostics")]
 fn log_blame(frames: f64) {
+    crate::access_probe::report();
     let all = BLAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let wide = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut all: Vec<_> = all.into_iter().collect();
@@ -8803,6 +8804,8 @@ impl Batch {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
+    let _probe_io = crate::access_probe::copy_io(src as usize, dst as usize, len);
+    #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
             // SAFETY: timing only: the caller vouches for the source.
@@ -8980,6 +8983,8 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let _probe_io = crate::access_probe::copy_io(src as usize, dst as usize, len);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {

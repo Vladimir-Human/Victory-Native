@@ -84,6 +84,11 @@ pub fn hooked(base: usize, size: usize, patched: usize) {
     IMAGE[2].store(patched, Relaxed);
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) fn title_image() -> (usize, usize) {
+    (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed))
+}
+
 /// Whether [`take`] stands for the heap's changed pages: the switch is on and
 /// the stores were patched.
 fn working() -> bool {
