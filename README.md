@@ -67,6 +67,7 @@ the frame now is the one thread that submits the title's work to the card
 |---|---|
 | `VICTORY_PORT_CONSTANTS=1` | The title's 174 MB constants heap is read by the card where the title writes it: no uploads, no fills |
 | `VICTORY_PORT_DESCRIPTORS=1` | The title's descriptor-table stores are patched (byte-checked) to report the slots they write, instead of a scan of ~600,000 slots a frame |
+| `VICTORY_PORT_DESCRIPTORS_TRACE=1` | Diagnostics builds, with port 2 on: a view record the fallback found unmarked gets hardware write watches (DR0-3) on its 32 bytes; every write to it is logged with the instruction, the 8 bytes it wrote, the thread and the callers by module and offset, the last one as CONFIRMED if the fallback finds the slot unmarked again |
 | `VICTORY_PORT_CBV=1` | Translated shaders read constant buffers in place as raw bytes (~22,000 fills a frame to none; -4.7 ms) |
 | `VICTORY_PORT_GUARD=1` | The write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
 | `VICTORY_PORT_JOURNAL=1` | The heaps' records are asked for at the title's submit, and the journal's notes are split into 64 parts with locks of their own (the submit thread's waits ~5 ms + 1 ms to ~0.3 ms; -1 to -3 ms) |

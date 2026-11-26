@@ -351,6 +351,236 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
             "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
         );
     }
+    #[cfg(feature = "diagnostics")]
+    {
+        // The watched slot found unmarked again: its last write is one the
+        // marks miss. Then this slot is watched, if none is.
+        trace::confirm(handle as usize);
+        trace::ask(handle as usize);
+    }
+}
+
+/// Who writes the records the marks miss (`VICTORY_PORT_DESCRIPTORS_TRACE=1`,
+/// diagnostics builds; off by default).
+///
+/// The fallback's writer is the last fault on the record's 64 KiB block:
+/// a hint, as any write to the block counts (the frame allocator mixes
+/// records, constants and vertices in the same blocks). Here a slot the
+/// fallback found unmarked gets four hardware watchpoints (DR0-3, writes of
+/// its 32 bytes, 8 each) in every thread of the process. Each write to it
+/// traps, and the trap notes the instruction after the store, which 8 bytes
+/// it wrote, the thread, and the code addresses on the writer's stack (by
+/// module and offset). The watch stands until the fallback finds the same
+/// slot unmarked again, then its last write is said as CONFIRMED: the one
+/// the marks miss. Or it stands 20 s, and the writes are said as candidates.
+/// One slot at a time; threads made after the arming are not watched.
+#[cfg(feature = "diagnostics")]
+mod trace {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    /// Whether the trace is on.
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_PORT_DESCRIPTORS_TRACE").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// The slot asked for next (0: none), the slot armed (0: none).
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static ARMED: AtomicUsize = AtomicUsize::new(0);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    /// Words of the writer's stack kept.
+    const STACK: usize = 48;
+
+    /// A trap: the instruction after the store, the thread, its stack.
+    struct Hit {
+        rip: usize,
+        /// Which 8 bytes of the 32-byte record were written (the watch that fired).
+        part: u64,
+        thread: u32,
+        stack: [usize; STACK],
+    }
+
+    /// Traps not said yet (the handler only pushes, when the lock is free).
+    static HITS: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
+
+    /// The watched slot the fallback just found unmarked.
+    static FOUND: AtomicUsize = AtomicUsize::new(0);
+
+    /// The fallback found the record at `handle` unmarked: if it is the
+    /// watched slot, the watch reports the writes it caught.
+    pub(super) fn confirm(handle: usize) {
+        if on() && ARMED.load(Relaxed) == handle {
+            FOUND.store(handle, Relaxed);
+        }
+    }
+
+    /// Asks for the slot at `handle` to be watched, if none is.
+    pub(super) fn ask(handle: usize) {
+        if !on() || handle & 7 != 0 {
+            return;
+        }
+        let _ = ASKED.compare_exchange(0, handle, Relaxed, Relaxed);
+        if !STARTED.swap(true, Relaxed) {
+            // SAFETY: our handler, registered once, first in line.
+            unsafe { windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(on_trap)) };
+            let _ = std::thread::Builder::new().name("victory-port2-trace".into()).spawn(run);
+        }
+    }
+
+    unsafe extern "system" fn on_trap(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        use windows_sys::Win32::Foundation::{EXCEPTION_SINGLE_STEP, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH};
+        // SAFETY: the system passes the exception being dispatched.
+        let (r, c) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+        if r.ExceptionCode != EXCEPTION_SINGLE_STEP as NTSTATUS || c.Dr6 & 0xf == 0 || ARMED.load(Relaxed) == 0 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let dr6 = c.Dr6;
+        c.Dr6 = 0;
+        let mut stack = [0usize; STACK];
+        // SAFETY: the trapping thread's own stack, above its stack pointer
+        // (this handler runs on that thread, below it).
+        unsafe { std::ptr::copy_nonoverlapping(c.Rsp as *const usize, stack.as_mut_ptr(), STACK) };
+        // SAFETY: plain call.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        if let Ok(mut hits) = HITS.try_lock()
+            && hits.len() < 256
+        {
+            hits.push(Hit { rip: c.Rip as usize, part: (dr6 & 0xf).trailing_zeros() as u64 * 8, thread, stack });
+        }
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+
+    /// Sets DR0-3 to `addresses` (writes of 8 bytes each) in every other
+    /// thread of the process, or clears them with none.
+    fn arm(addresses: &[usize]) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_DEBUG_REGISTERS_AMD64, GetThreadContext, SetThreadContext};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT,
+            THREAD_SUSPEND_RESUME,
+        };
+        // SAFETY: plain calls; a thread is suspended only between its
+        // SuspendThread and ResumeThread, with nothing allocated between.
+        unsafe {
+            let (me, process) = (GetCurrentThreadId(), GetCurrentProcessId());
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let mut threads = Vec::new();
+            let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..std::mem::zeroed() };
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+                    threads.push(entry.th32ThreadID);
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            let mut context: CONTEXT = std::mem::zeroed();
+            for id in threads {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, id);
+                if thread.is_null() {
+                    continue;
+                }
+                if SuspendThread(thread) != u32::MAX {
+                    context.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+                    if GetThreadContext(thread, &mut context) != 0 {
+                        // Ln, RWn = 01 (writes), LENn = 11 (8 bytes), for up to
+                        // four addresses.
+                        context.Dr7 &= !0xffff_00ff;
+                        for (n, &address) in addresses.iter().take(4).enumerate() {
+                            match n {
+                                0 => context.Dr0 = address as u64,
+                                1 => context.Dr1 = address as u64,
+                                2 => context.Dr2 = address as u64,
+                                _ => context.Dr3 = address as u64,
+                            }
+                            context.Dr7 |= 1 << (2 * n) | 0b01 << (16 + 4 * n) | 0b11 << (18 + 4 * n);
+                        }
+                        context.Dr6 = 0;
+                        SetThreadContext(thread, &context);
+                    }
+                    ResumeThread(thread);
+                }
+                CloseHandle(thread);
+            }
+        }
+    }
+
+    /// Where `at` is: in the title, in a loaded module, or neither.
+    fn place(at: usize) -> Option<String> {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
+        };
+        let (base, size) = (super::IMAGE[0].load(Relaxed), super::IMAGE[1].load(Relaxed));
+        if at >= base && at < base + size {
+            return Some(format!("title+{:#x}", at - base));
+        }
+        let mut module = std::ptr::null_mut();
+        // SAFETY: asks which module holds an address; no reference taken.
+        let found = unsafe {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, at as *const u16, &mut module)
+        } != 0;
+        if !found {
+            return None;
+        }
+        let mut name = [0u16; 260];
+        // SAFETY: the module just found, and a buffer of its length.
+        let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+        let path = String::from_utf16_lossy(&name[..n]);
+        let file = path.rsplit('\\').next().unwrap_or(&path).to_owned();
+        Some(format!("{file}+{:#x}", at - module as usize))
+    }
+
+    fn run() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let slot = ASKED.swap(0, Relaxed);
+            if slot == 0 {
+                continue;
+            }
+            FOUND.store(0, Relaxed);
+            ARMED.store(slot, Relaxed);
+            // The whole 32-byte record, 8 bytes a watch: which part of it a
+            // write changed is said too.
+            arm(&[slot, slot + 8, slot + 16, slot + 24]);
+            // Armed until the fallback finds this slot unmarked (every write
+            // before that is caught, the last one is the one it missed), or
+            // 20 s.
+            for _ in 0..200 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if FOUND.load(Relaxed) == slot {
+                    break;
+                }
+            }
+            let found = FOUND.swap(0, Relaxed) == slot;
+            arm(&[]);
+            ARMED.store(0, Relaxed);
+            let hits = std::mem::take(&mut *HITS.lock().unwrap_or_else(|e| e.into_inner()));
+            if hits.is_empty() {
+                tracing::info!(slot = format_args!("{slot:#x}"), "renderer port 2 trace: no write to the slot in 20 s");
+            }
+            let n = hits.len();
+            for (i, hit) in hits.iter().enumerate().skip(n.saturating_sub(16)) {
+                let at = place(hit.rip).unwrap_or_else(|| format!("{:#x}", hit.rip));
+                let callers: Vec<String> = hit.stack.iter().filter_map(|&w| place(w)).take(8).collect();
+                let line = format!("write {}/{n} bytes +{} thread {} after {at} callers {}", i + 1, hit.part, hit.thread, callers.join(" < "));
+                if found && i + 1 == n {
+                    tracing::warn!(slot = format_args!("{slot:#x}"), %line, "renderer port 2 trace: CONFIRMED the last write before the fallback found the slot unmarked (the store is the instruction before `after`)");
+                } else {
+                    tracing::info!(slot = format_args!("{slot:#x}"), found, %line, "renderer port 2 trace: a write to the watched slot");
+                }
+            }
+            // Let the slot's next miss be another one.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let _ = ASKED.swap(0, Relaxed);
+        }
+    }
 }
 
 /// Where `address` is: in the title's image, or a module and the place in it
