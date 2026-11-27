@@ -25,12 +25,17 @@ if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'; $settings.VICTORY_CARD_STEPS = '0'
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
-    # Two frames in the line of submissions: the title records the next while ours sends this one (RTX 2070 SUPER, Series S: 179 -> 164 ms median, p90 260 -> 210)
-    $settings.VICTORY_SUBMIT_FRAMES = '2'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Borderless) { $settings.VICTORY_BORDERLESS = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# Port 1 and recording two frames ahead have shown rendering artifacts together.
+# Request two frames explicitly with -More after validating the scene.
+if ($settings.VICTORY_SUBMIT_FRAMES -eq '2' -and
+    ($settings.VICTORY_PORT_CONSTANTS -eq '1' -or $settings.VICTORY_PORT_ALL -eq '1')) {
+    Write-Warning 'Using one submitted frame because renderer port 1 is enabled.'
+    $settings.VICTORY_SUBMIT_FRAMES = '1'
+}
 if ($Build -eq 'release' -and $settings.ContainsKey('VICTORY_D3D12_DRED')) {
     # Read only by a build with the diagnostics feature (crates/victory-gpu/src/host.rs).
     Write-Host 'VICTORY_D3D12_DRED does nothing unless this release build has the diagnostics feature; -Build diag has it.'
