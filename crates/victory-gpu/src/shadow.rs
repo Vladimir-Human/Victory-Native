@@ -3207,6 +3207,38 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
+    /// Whether this copy is a loose window of title memory outside buffers.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
+    /// Bytes from `address` that a root shader resource view may read in this
+    /// copy: the whole buffer tail for title buffers, or for a loose window
+    /// capped to [`reach_cells`] 4 MiB cells from `address`'s cell so a wider
+    /// merged window never refreshes or exposes extra cells beyond the policy.
+    pub(crate) fn root_srv_left(&self, address: u64) -> u64 {
+        let left = self.left(address);
+        if !self.window {
+            return left;
+        }
+        let cell = address & !(WINDOW - 1);
+        let cap = cell.saturating_add(reach_cells().saturating_mul(WINDOW)).saturating_sub(address);
+        left.min(cap)
+    }
+
+    /// Bytes from `address` to the end of its 4 MiB cell for loose windows, or
+    /// the whole buffer tail for title buffers (root UAVs keep single-cell
+    /// scope even when their cell's window was grown for a root SRV).
+    pub(crate) fn cell_left(&self, address: u64) -> u64 {
+        let left = self.left(address);
+        if !self.window {
+            return left;
+        }
+        let cell = address & !(WINDOW - 1);
+        let cap = cell.saturating_add(WINDOW).saturating_sub(address);
+        left.min(cap)
+    }
+
     /// Whether the memory behind the copy turned out not to be write-watched:
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
@@ -3344,7 +3376,7 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::Release);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -5423,12 +5455,16 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let max_len = MAX_LOOSE_LEN.load(Ordering::Acquire);
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .range((at.saturating_sub(max_len), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if !gone.is_empty() {
+            LOOSE_GEN.fetch_add(1, Ordering::Release);
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -5484,6 +5520,10 @@ pub(crate) fn find_reaching(address: u64) -> Option<Arc<Shadow>> {
 /// ([`find_reaching`]): its own and the next one by default;
 /// `VICTORY_ROOT_VIEW_CELLS` sets 1 (the cell alone, as before) to 8.
 fn reach_cells() -> u64 {
+    #[cfg(test)]
+    if let Some(n) = REACH_CELLS_IN_TEST.get() {
+        return n.clamp(1, 8);
+    }
     static CELLS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CELLS.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_CELLS")
@@ -5491,6 +5531,36 @@ fn reach_cells() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(REACH_CELLS, |n| n.clamp(1, 8))
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static REACH_CELLS_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static ONE_WINDOW_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn one_window_value(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether loose windows consolidate to one backing copy per title memory
+/// span on the default 4 MiB grid (growing/merging in place and reusing any
+/// covering window instead of keeping separate 4 MiB + 8 MiB copies over the
+/// same memory). On by default; `VICTORY_ONE_WINDOW=0` restores exact
+/// per-key loose windows.
+fn one_window() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ONE_WINDOW_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| one_window_value(std::env::var("VICTORY_ONE_WINDOW").ok().as_deref()))
+}
+
+/// Maximum size of a coalesced loose window when merging overlapping asks:
+/// 16 MiB by default (4 cells), scaling up when `VICTORY_ROOT_VIEW_CELLS` > 4.
+fn max_merged_window() -> u64 {
+    (4 * WINDOW).max(reach_cells() * WINDOW)
 }
 
 /// The cells a root shader resource view's window takes by default.
@@ -5854,64 +5924,128 @@ pub(crate) fn by_address(start: u64, len: u64, arena_writes: bool) -> Option<Arc
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: bool) -> Option<Arc<Shadow>> {
-    let (cell, _) = window_of(address, end, WINDOW);
-    let named = if unsized_ask && reach {
-        reaching(cell)
-    } else {
-        window_of(address, end, if unsized_ask { WINDOW } else { window() })
-    };
-    // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
-    // The window is there already (nearly always): readers share the lock.
-    if (reach || !(unsized_ask && tails())) && !(any && fine() && !unsized_ask) {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
-            note(shadow);
-            return Some(shadow.clone());
-        }
-    }
+/// Upper bound on the length of any window ever inserted into [`LOOSE`], used
+/// to bound range queries over overlapping or covering windows.
+static MAX_LOOSE_LEN: AtomicU64 = AtomicU64::new(WINDOW);
+
+/// Incremented whenever a loose window is replaced, subsumed, or joined by an
+/// overlapping window so descriptor caches (`ListViews`, `fresh_tables`, and
+/// `heap_buffer_pass`) immediately refresh slots viewing superseded buffers.
+static LOOSE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Current loose-window layout generation ([`LOOSE_GEN`]).
+pub(crate) fn loose_gen() -> u64 {
+    LOOSE_GEN.load(Ordering::Acquire)
+}
+
+/// Removes all [`LOOSE`] entries lying inside `[start, end)` (tests).
+#[cfg(test)]
+pub(crate) fn clear_loose_range_for_test(start: u64, end: u64) {
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && reach {
-        named
-    } else if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+    let keys: Vec<(u64, u64)> = map
+        .keys()
+        .copied()
+        .filter(|&(s, l)| s >= start && s.saturating_add(l) <= end)
+        .collect();
+    for k in keys {
+        map.remove(&k);
     }
+}
+
+/// Runs `f` with explicit thread-local `one_window` and `reach_cells` test
+/// overrides, always restoring both on exit.
+#[cfg(test)]
+pub(crate) fn with_one_window_for_test<T>(on: bool, cells: u64, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ONE_WINDOW_IN_TEST.set(None);
+            REACH_CELLS_IN_TEST.set(None);
+        }
+    }
+    ONE_WINDOW_IN_TEST.set(Some(on));
+    REACH_CELLS_IN_TEST.set(Some(cells));
+    let _reset = Reset;
+    f()
+}
+
+/// Whether a loose window is actively written by a live command list or an
+/// in-flight submission and must stay undisturbed until its GPU writes land.
+fn actively_written(shadow: &Arc<Shadow>) -> bool {
+    shadow.written.load(Ordering::Acquire) && (shadow.writes_pending() || Arc::strong_count(shadow) > 1)
+}
+
+/// Finds an existing window in `map` that covers `[need_start, need_end)`.
+/// For non-reaching asks (`!reach`), actively written and in-place windows
+/// take priority so GPU writes never split across buffers and zero-copy
+/// in-place windows stay preferred; otherwise picks the longest covering
+/// window (tie-break lowest start) deterministically.
+fn covering_in(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    need_start: u64,
+    need_end: u64,
+    reach: bool,
+) -> Option<Arc<Shadow>> {
+    let max_len = MAX_LOOSE_LEN.load(Ordering::Acquire);
+    map.range((need_start.saturating_sub(max_len), 0)..=(need_start, u64::MAX))
+        .rev()
+        .filter(|&(&(s, l), _)| s <= need_start && s.saturating_add(l) >= need_end)
+        .max_by_key(|&(&(s, l), shadow)| {
+            let active_write = !reach && actively_written(shadow);
+            let in_place = !reach && shadow.place.is_some();
+            (active_write, in_place, l, std::cmp::Reverse(s))
+        })
+        .map(|(_, shadow)| shadow.clone())
+}
+
+/// Plans a consolidated loose window covering `want = (want_start, want_len)`
+/// given replaceable strictly-overlapping existing windows `overlapping` and
+/// merge cap `max_merged`.
+///
+/// Always subsumes windows already contained inside `want` (zero growth), then
+/// greedily merges extending overlaps up to `max_merged.max(want_len)` in
+/// order of least added span. Returns `(start, len, subsumed_keys)`.
+fn plan_merge(
+    overlapping: &[(u64, u64)],
+    want: (u64, u64),
+    max_merged: u64,
+) -> (u64, u64, Vec<(u64, u64)>) {
+    let (mut u_start, mut u_end) = (want.0, want.0.saturating_add(want.1));
+    let limit = max_merged.max(want.1);
+    let mut subsumed = Vec::new();
+    let mut extenders = Vec::new();
+    for &(s, l) in overlapping {
+        let e = s.saturating_add(l);
+        if s >= u_start && e <= u_end {
+            subsumed.push((s, l));
+        } else {
+            extenders.push((s, l));
+        }
+    }
+    extenders.sort_unstable_by_key(|&(s, l)| {
+        let e = s.saturating_add(l);
+        let growth = u_start.saturating_sub(s).saturating_add(e.saturating_sub(u_end));
+        (growth, l, s)
+    });
+    for (s, l) in extenders {
+        let cand_start = u_start.min(s);
+        let cand_end = u_end.max(s.saturating_add(l));
+        if cand_end - cand_start <= limit {
+            u_start = cand_start;
+            u_end = cand_end;
+            subsumed.push((s, l));
+        }
+    }
+    (u_start, u_end - u_start, subsumed)
+}
+
+/// Allocates a new loose [`Shadow`] backing `[start, start + len)` (in place,
+/// BAR-mapped, shared, or card-backed according to active settings).
+fn make_loose_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -5921,10 +6055,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: bool) -> O
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -5959,8 +6090,205 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: bool) -> O
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
+    Some(shadow)
+}
+
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: bool) -> Option<Arc<Shadow>> {
+    let (cell, _) = window_of(address, end, WINDOW);
+    // Under the lock, with the handing out: see `let_go_idle`.
+    let note = |shadow: &Shadow| {
+        // (Read first: the lines are shared by all recording threads.)
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.asked[0].load(Ordering::Relaxed) > address {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if shadow.asked[1].load(Ordering::Relaxed) < end {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
+        if unsized_ask {
+            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+
+    if one_window() && !fine() && !tails() {
+        // Fast path for root SRVs: if an existing window already covers the
+        // full `reach_cells()` reach from `cell`, skip `committed_run` (`VirtualQuery`).
+        if unsized_ask && reach {
+            let full_end = cell.saturating_add(reach_cells().saturating_mul(WINDOW));
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(shadow) = covering_in(&map, cell, full_end, true) {
+                note(&shadow);
+                return Some(shadow);
+            }
+        }
+        let ((need_start, need_end), (want_start, want_len)) = if unsized_ask && reach {
+            let (s, l) = reaching(cell);
+            ((s, s.saturating_add(l)), (s, l))
+        } else if unsized_ask {
+            ((cell, cell.saturating_add(WINDOW)), (cell, WINDOW))
+        } else {
+            let (s, l) = window_of(address, end, WINDOW);
+            ((address, end), (s, l))
+        };
+        let want_end = want_start.saturating_add(want_len);
+        // Common path: an existing window already covers `[need_start, need_end)`.
+        {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(shadow) = covering_in(&map, need_start, need_end, reach) {
+                note(&shadow);
+                return Some(shadow);
+            }
+        }
+        let mut retired: Vec<Arc<Shadow>> = Vec::new();
+        let created = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(shadow) = covering_in(&map, need_start, need_end, reach) {
+                note(&shadow);
+                return Some(shadow);
+            }
+            let max_len = MAX_LOOSE_LEN.load(Ordering::Acquire);
+            // Inspect `&Arc<Shadow>` in place without cloning so `Arc::strong_count`
+            // inside `actively_written()` reflects only external holders.
+            let replaceable: Vec<(u64, u64)> = map
+                .range((want_start.saturating_sub(max_len), 0)..(want_end, 0))
+                .filter(|&(&(s, l), shadow)| {
+                    s.saturating_add(l) > want_start
+                        && !actively_written(shadow)
+                        && shadow.place.is_none()
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            let (mut start, mut len, mut subsumed_keys) =
+                plan_merge(&replaceable, (want_start, want_len), max_merged_window());
+            let new_shadow = match make_loose_shadow(start, len) {
+                Some(shadow) => shadow,
+                None if len > want_len => {
+                    // Tight memory fallback: allocate the requested window alone.
+                    start = want_start;
+                    len = want_len;
+                    subsumed_keys.retain(|&(s, l)| s >= start && s.saturating_add(l) <= want_end);
+                    make_loose_shadow(start, len)?
+                }
+                None => return None,
+            };
+            let new_end = start.saturating_add(len);
+            // Catch any additional replaceable window now strictly contained
+            // within the expanded `[start, new_end)`.
+            for (&(s, l), old) in map.range((start, 0)..(new_end, 0)) {
+                if s.saturating_add(l) <= new_end
+                    && !actively_written(old)
+                    && !subsumed_keys.contains(&(s, l))
+                {
+                    subsumed_keys.push((s, l));
+                }
+            }
+            // Keep only subsumed windows that are safe to replace: never
+            // demote a zero-copy in-place window to a copy, and never drop a
+            // descriptor-held window when replacing with an unseeded card copy.
+            let mut to_remove: Vec<(u64, u64)> = Vec::new();
+            let mut to_seed: Vec<(u64, u64)> = Vec::new();
+            for key in subsumed_keys {
+                if let Some(old) = map.get(&key)
+                    && !actively_written(old)
+                    && (old.place.is_none() || new_shadow.place.is_some())
+                    && (new_shadow.card.is_none() || crate::host::references(&old.buffer) == 1)
+                {
+                    if new_shadow.card.is_none()
+                        && new_shadow.place.is_none()
+                        && crate::host::references(&old.buffer) > 1
+                    {
+                        to_seed.push((old.start, old.len));
+                    }
+                    to_remove.push(key);
+                }
+            }
+            // Before publishing `new_shadow`, seed any region whose superseded
+            // window is currently viewed by a live descriptor slot so an
+            // in-flight shader never reads zeros if the slot is remirrored.
+            for (old_start, old_len) in to_seed {
+                debug_assert!(old_start >= start && old_start.saturating_add(old_len) <= new_end);
+                let off = (old_start - start) as usize;
+                let n = old_len as usize;
+                // SAFETY: `new_shadow` is not published yet, `data` maps `len`
+                // bytes, and `[off, off + n)` lies inside `[0, len)`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(new_shadow.data.add(off), n) };
+                let _ = crate::host::read_there(old_start as *const u8, dst);
+            }
+            for key in to_remove {
+                if let Some(old) = map.remove(&key) {
+                    let lo = old.asked[0].load(Ordering::Relaxed);
+                    let hi = old.asked[1].load(Ordering::Relaxed);
+                    if lo != u64::MAX {
+                        new_shadow.asked[0].fetch_min(lo, Ordering::Relaxed);
+                    }
+                    if hi != 0 {
+                        new_shadow.asked[1].fetch_max(hi, Ordering::Relaxed);
+                    }
+                    let unsized_prev = old.unsized_asks.load(Ordering::Relaxed);
+                    if unsized_prev > 0 {
+                        new_shadow.unsized_asks.fetch_add(unsized_prev, Ordering::Relaxed);
+                    }
+                    retired.push(old);
+                }
+            }
+            let remaining_overlap = map
+                .range((start.saturating_sub(max_len), 0)..(new_end, 0))
+                .any(|(&(s, l), _)| s.saturating_add(l) > start);
+            note(&new_shadow);
+            map.insert((start, len), new_shadow.clone());
+            MAX_LOOSE_LEN.fetch_max(len, Ordering::Release);
+            if !retired.is_empty() || remaining_overlap {
+                LOOSE_GEN.fetch_add(1, Ordering::Release);
+            }
+            new_shadow
+        };
+        // Retire superseded windows outside `LOOSE.write()` so GPU fences and
+        // `bury_lag()` keep their D3D12 buffers alive until in-flight lists finish.
+        for old in retired {
+            crate::host::retire(old);
+        }
+        return Some(created);
+    }
+
+    let named = if unsized_ask && reach {
+        reaching(cell)
+    } else {
+        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+    };
+    // The window is there already (nearly always): readers share the lock.
+    if (reach || !(unsized_ask && tails())) && !(any && fine() && !unsized_ask) {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&named) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+    }
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let (start, len) = if unsized_ask && reach {
+        named
+    } else if unsized_ask && tails() {
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+    } else if any && fine() && !unsized_ask {
+        // The windows that begin in the ask's cell at or below the ask (one
+        // that begins in a cell below and reaches this far is passed over:
+        // the ask then makes its own).
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        holder(there, address, end).unwrap_or(named)
+    } else {
+        named
+    };
+    if let Some(shadow) = map.get(&(start, len)) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    let shadow = make_loose_shadow(start, len)?;
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    MAX_LOOSE_LEN.fetch_max(len, Ordering::Release);
     Some(shadow)
 }
 
@@ -6049,8 +6377,9 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        LOOSE, ONE_WINDOW_IN_TEST, REACH_CELLS_IN_TEST, WINDOW, cover, default_card_limits_mb,
+        find, find_any, find_reaching, grid, holder, longest_tail, loose_gen, one_window_value,
+        plan_merge, resolve_card_limits, tail_of, window_of, window_victims,
     };
 
     #[test]
@@ -6202,6 +6531,421 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn one_window_switch_defaults_on_and_honors_zero() {
+        assert!(one_window_value(None));
+        assert!(one_window_value(Some("")));
+        assert!(one_window_value(Some("1")));
+        assert!(one_window_value(Some("true")));
+        assert!(!one_window_value(Some("0")));
+        assert!(!one_window_value(Some(" 0 ")));
+    }
+
+    #[test]
+    fn plan_merge_consolidates_contained_and_extending_overlaps_within_cap() {
+        const C: u64 = WINDOW;
+        const CAP: u64 = 4 * C;
+        let base = 0xd_2000_0000u64;
+
+        // Same-cell 4 MiB window grows in place to 8 MiB.
+        let (s, l, sub) = plan_merge(&[(base, C)], (base, 2 * C), CAP);
+        assert_eq!((s, l), (base, 2 * C));
+        assert_eq!(sub, vec![(base, C)]);
+
+        // Two adjacent 4 MiB windows are both subsumed by an 8 MiB root-view reach.
+        let (s, l, sub) = plan_merge(&[(base, C), (base + C, C)], (base, 2 * C), CAP);
+        assert_eq!((s, l), (base, 2 * C));
+        assert_eq!(sub, vec![(base, C), (base + C, C)]);
+
+        // Partial reach (4.5 MiB) grows into 8 MiB when a sized ask covers the next cell.
+        let half = 512 << 10;
+        let (s, l, sub) = plan_merge(&[(base, C + half)], (base + C, C), CAP);
+        assert_eq!((s, l), (base, 2 * C));
+        assert_eq!(sub, vec![(base, C + half)]);
+
+        // Adjacent root-view chain merges (C0, 8M) + (C2, 4M) with [C1, C3) -> (C0, 12M).
+        let (s, l, sub) = plan_merge(&[(base, 2 * C), (base + 2 * C, C)], (base + C, 2 * C), CAP);
+        assert_eq!((s, l), (base, 3 * C));
+        assert_eq!(sub, vec![(base + 2 * C, C), (base, 2 * C)]);
+
+        // Cap boundary: (C0, 16M) + (C4, 4M) with [C3, C5) subsumes (C4, 4M) for free
+        // without exceeding the 16 MiB merge cap.
+        let (s, l, sub) = plan_merge(
+            &[(base, 4 * C), (base + 4 * C, C)],
+            (base + 3 * C, 2 * C),
+            CAP,
+        );
+        assert_eq!((s, l), (base + 3 * C, 2 * C));
+        assert_eq!(sub, vec![(base + 4 * C, C)]);
+
+        // A single ask larger than the default merge cap still subsumes contained windows.
+        let (s, l, sub) = plan_merge(&[(base, 4 * C)], (base, 6 * C), CAP);
+        assert_eq!((s, l), (base, 6 * C));
+        assert_eq!(sub, vec![(base, 4 * C)]);
+    }
+
+    /// Reserved 4 MiB-aligned virtual region with selective commits so tests
+    /// control exact `committed_run` boundaries and isolate their `LOOSE` keys.
+    struct AlignedArena {
+        raw: *mut std::ffi::c_void,
+        base: u64,
+        span: u64,
+    }
+
+    impl AlignedArena {
+        fn new(cells: u64, commit_bytes: u64) -> Self {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+            };
+            let span = cells * WINDOW;
+            let reserve = (span + WINDOW) as usize;
+            // SAFETY: fresh private reservation of our own, released in Drop.
+            let raw = unsafe { VirtualAlloc(std::ptr::null(), reserve, MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!raw.is_null(), "VirtualAlloc MEM_RESERVE failed");
+            let base = (raw as u64).next_multiple_of(WINDOW);
+            if commit_bytes > 0 {
+                // SAFETY: committing a prefix inside our own reservation.
+                let committed = unsafe {
+                    VirtualAlloc(base as *const _, commit_bytes as usize, MEM_COMMIT, PAGE_READWRITE)
+                };
+                assert!(!committed.is_null(), "VirtualAlloc MEM_COMMIT failed");
+            }
+            Self { raw, base, span }
+        }
+
+        fn loose_keys(&self) -> Vec<(u64, u64)> {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            map.keys()
+                .copied()
+                .filter(|&(s, l)| s >= self.base && s + l <= self.base + self.span)
+                .collect()
+        }
+
+        fn clear_loose(&self) {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(u64, u64)> = map
+                .keys()
+                .copied()
+                .filter(|&(s, l)| s >= self.base && s + l <= self.base + self.span)
+                .collect();
+            for k in keys {
+                map.remove(&k);
+            }
+        }
+    }
+
+    impl Drop for AlignedArena {
+        fn drop(&mut self) {
+            self.clear_loose();
+            ONE_WINDOW_IN_TEST.set(None);
+            REACH_CELLS_IN_TEST.set(None);
+            // SAFETY: releasing our own VirtualAlloc reservation after removing
+            // all LOOSE entries referencing it.
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(
+                    self.raw,
+                    0,
+                    windows_sys::Win32::System::Memory::MEM_RELEASE,
+                );
+            }
+        }
+    }
+
+    /// Proves one-window consolidation on real D3D12 buffers (both HW GPU and
+    /// WARP under `VICTORY_D3D12_WARP=1`):
+    /// - overlapping sized + root-view asks produce zero duplicate backing
+    ///   (`window_bytes == cover()`);
+    /// - adjacent root-view reach merges into one window including partial
+    ///   committed tails;
+    /// - `root_srv_left` / `cell_left` honor `VICTORY_ROOT_VIEW_CELLS`;
+    /// - `VICTORY_ONE_WINDOW=0` restores exact legacy per-key windows.
+    #[test]
+    fn one_window_eliminates_duplicate_backing_for_sized_and_root_views() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let partial = 512u64 << 10;
+        let arena = AlignedArena::new(4, 2 * WINDOW + partial);
+        let c0 = arena.base;
+        let c1 = c0 + WINDOW;
+        ONE_WINDOW_IN_TEST.set(Some(true));
+        REACH_CELLS_IN_TEST.set(Some(2));
+
+        // 1) Sized asks in C0 and C1 make two 4 MiB windows.
+        let s0 = find(c0 + 0x1000, 0x2000).expect("C0 sized window");
+        let s1 = find(c1 + 0x1000, 0x2000).expect("C1 sized window");
+        assert_eq!(s0.span(), (c0, WINDOW));
+        assert_eq!(s1.span(), (c1, WINDOW));
+        assert_eq!(arena.loose_keys(), vec![(c0, WINDOW), (c1, WINDOW)]);
+        drop((s0, s1));
+
+        // 2) Root SRV at C0 + 0x370000 grows/consolidates into ONE 8 MiB window
+        //    covering both C0 and C1 with zero duplicate backing.
+        let gen_before = loose_gen();
+        let r0 = find_reaching(c0 + 0x37_0000).expect("C0 root SRV window");
+        assert_eq!(r0.span(), (c0, 2 * WINDOW));
+        assert!(loose_gen() > gen_before, "LOOSE_GEN must advance on consolidation");
+        assert_eq!(r0.root_srv_left(c0 + 0x37_0000), 2 * WINDOW - 0x37_0000);
+        assert_eq!(r0.cell_left(c0 + 0x37_0000), WINDOW - 0x37_0000);
+        let keys = arena.loose_keys();
+        assert_eq!(keys, vec![(c0, 2 * WINDOW)]);
+        let bytes: u64 = keys.iter().map(|&(_, l)| l).sum();
+        assert_eq!(bytes, cover(keys.iter().copied()), "zero duplicate backing");
+
+        // 3) Subsequent sized asks in C0 and C1 reuse the exact same window.
+        let reuse0 = find(c0 + 0x1000, 0x2000).expect("reuse C0");
+        let reuse1 = find(c1 + 0x1000, 0x2000).expect("reuse C1");
+        let reuse_any = find_any(c1 + 0x5000, 0x4000).expect("reuse C1 find_any");
+        assert!(std::sync::Arc::ptr_eq(&r0, &reuse0));
+        assert!(std::sync::Arc::ptr_eq(&r0, &reuse1));
+        assert!(std::sync::Arc::ptr_eq(&r0, &reuse_any));
+        assert_eq!(arena.loose_keys(), vec![(c0, 2 * WINDOW)]);
+        drop((r0, reuse0, reuse1, reuse_any));
+
+        // 4) Adjacent root SRV in C1 reaches into partial 512 KiB of C2:
+        //    merges into ONE 8.5 MiB window, still zero duplicate backing.
+        let r1 = find_reaching(c1 + 0x37_0000).expect("C1 root SRV window");
+        assert_eq!(r1.span(), (c0, 2 * WINDOW + partial));
+        let keys = arena.loose_keys();
+        assert_eq!(keys, vec![(c0, 2 * WINDOW + partial)]);
+        assert_eq!(
+            keys.iter().map(|&(_, l)| l).sum::<u64>(),
+            cover(keys.iter().copied()),
+            "zero duplicate backing after adjacent merge"
+        );
+        // Root SRV reach from C0 stays capped at 2 cells (never refreshes extra cells).
+        assert_eq!(r1.root_srv_left(c0 + 0x37_0000), 2 * WINDOW - 0x37_0000);
+        // Root SRV reach from C1 reaches all committed 512 KiB past C1's end.
+        assert_eq!(r1.root_srv_left(c1 + 0x37_0000), WINDOW + partial - 0x37_0000);
+        // VICTORY_ROOT_VIEW_CELLS=1 clamps root SRV reach back to a single cell.
+        REACH_CELLS_IN_TEST.set(Some(1));
+        assert_eq!(r1.root_srv_left(c0 + 0x37_0000), WINDOW - 0x37_0000);
+        drop(r1);
+
+        // 5) Kill-switch (`VICTORY_ONE_WINDOW=0`) restores legacy separate keys.
+        arena.clear_loose();
+        ONE_WINDOW_IN_TEST.set(Some(false));
+        REACH_CELLS_IN_TEST.set(Some(2));
+        let leg_s = find(c0 + 0x1000, 0x2000).expect("legacy sized");
+        let leg_r = find_reaching(c0 + 0x37_0000).expect("legacy reaching");
+        assert!(!std::sync::Arc::ptr_eq(&leg_s, &leg_r));
+        assert_eq!(arena.loose_keys(), vec![(c0, WINDOW), (c0, 2 * WINDOW)]);
+        drop((leg_s, leg_r));
+    }
+
+    /// Real D3D12 GPU + WARP test (validated under `VICTORY_D3D12_DEBUG=1`):
+    /// - writes distinct sentinel dwords across the 4 MiB cell boundary
+    ///   (including byte offset +610,972 from `C0 + 0x370000`);
+    /// - grows a 4 MiB window in place to 8 MiB while holding both the old
+    ///   buffer (simulating an in-flight GPU submission + descriptor slot) and
+    ///   the new buffer;
+    /// - verifies pre-seeding of `C0` into the new buffer BEFORE `update()`;
+    /// - creates a real raw buffer SRV covering `root_srv_left` on `r0.buffer`;
+    /// - executes GPU `CopyBufferRegion` from BOTH the retired 4 MiB buffer
+    ///   and the grown 8 MiB buffer across the 4 MiB boundary, waits on a real
+    ///   D3D12 fence, and proves bit-exact readback with zero device removal;
+    /// - verifies actively written UAV windows are never split across buffers.
+    #[test]
+    fn one_window_preserves_intact_data_across_cell_boundary_and_fence_safety_on_gpu() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let arena = AlignedArena::new(3, 2 * WINDOW);
+        let c0 = arena.base;
+        let c1 = c0 + WINDOW;
+        ONE_WINDOW_IN_TEST.set(Some(true));
+        REACH_CELLS_IN_TEST.set(Some(2));
+
+        // Populate recognizable sentinel dwords in C0, right at the 4 MiB boundary,
+        // and past the boundary in C1 (including +610,972 from C0 + 0x370000).
+        let base_ask = c0 + 0x37_0000;
+        let sentinels: &[(u64, u32)] = &[
+            (c0 + 0x1000, 0x1122_3344),
+            (base_ask, 0xA0B0_C0D0),
+            (c1 - 4, 0xDEAD_BEEF),
+            (c1, 0xCAFE_BABE),
+            (base_ask + 610_972, 0x55AA_F00D),
+            (c1 + 0x10_0000, 0x7788_99AA),
+        ];
+        for &(addr, val) in sentinels {
+            // SAFETY: inside our committed 8 MiB arena, 4-byte aligned.
+            unsafe { (addr as *mut u32).write(val) };
+        }
+
+        // Start with a 4 MiB window and hold an extra COM ref on `s0.buffer`
+        // (simulating a live descriptor slot viewing `s0.buffer`).
+        let s0 = find(c0 + 0x1000, 0x2000).expect("initial 4 MiB window");
+        assert_eq!(s0.span(), (c0, WINDOW));
+        s0.update((c0 + 0x1000) as usize, 0x2000);
+        let kept_old_buf = s0.buffer.clone();
+        assert!(crate::host::references(&s0.buffer) > 1);
+
+        // Grow in place via root SRV: `s0` is removed & retired, `r0` covers 8 MiB.
+        let r0 = find_reaching(base_ask).expect("grown 8 MiB window");
+        assert!(!std::sync::Arc::ptr_eq(&s0, &r0));
+        assert_eq!(r0.span(), (c0, 2 * WINDOW));
+        assert_eq!(arena.loose_keys(), vec![(c0, 2 * WINDOW)]);
+
+        // Because `s0.buffer` had COM refcount > 1, C0 was pre-seeded into `r0`
+        // BEFORE `r0.update()` ran so a remirrored slot never observes zeros.
+        let seeded_c0 = unsafe { (r0.data.add(0x1000) as *const u32).read() };
+        assert_eq!(seeded_c0, 0x1122_3344, "pre-seeded C0 byte must be live before update");
+
+        // Now refresh the full root-SRV reach across the 4 MiB cell boundary.
+        let reach_len = r0.root_srv_left(base_ask);
+        assert_eq!(reach_len, 2 * WINDOW - 0x37_0000);
+        r0.update(base_ask as usize, reach_len as usize);
+
+        // Validate real D3D12 raw buffer SRV descriptor creation for the grown window.
+        // SAFETY: plain CPU descriptor heap and valid in-bounds raw SRV desc.
+        unsafe {
+            let cpu_heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("CPU SRV heap");
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: (base_ask - c0) / 4,
+                        NumElements: (reach_len / 4) as u32,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(
+                &r0.buffer,
+                Some(&srv),
+                cpu_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+        }
+
+        // Execute real D3D12 GPU copies from BOTH the retired 4 MiB buffer (`s0`)
+        // and the grown 8 MiB buffer (`r0`) across the 4 MiB cell boundary.
+        const READBACK_BYTES: u64 = 64;
+        let readback_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let readback_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: READBACK_BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: plain D3D12 command execution and fence wait on `host.queue`.
+        unsafe {
+            let mut rb: Option<ID3D12Resource> = None;
+            host.device
+                .CreateCommittedResource(
+                    &readback_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &readback_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb,
+                )
+                .expect("readback buffer");
+            let rb = rb.unwrap();
+            let alloc: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("allocator");
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("command list");
+
+            // Slot 0: from retired `s0.buffer` at C0 + 0x1000 (fence-safe read).
+            list.CopyBufferRegion(&rb, 0, &s0.buffer, 0x1000, 4);
+            // Slots 1..6: from grown `r0.buffer` at every sentinel including cross-cell offsets.
+            for (i, &(addr, _)) in sentinels.iter().enumerate() {
+                let dst_off = ((i + 1) * 4) as u64;
+                list.CopyBufferRegion(&rb, dst_off, &r0.buffer, addr - c0, 4);
+            }
+            list.Close().expect("close list");
+
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            let lists = [Some(windows::core::Interface::cast::<ID3D12CommandList>(&list).unwrap())];
+            host.queue().ExecuteCommandLists(&lists);
+            host.queue().Signal(&fence, 1).expect("signal");
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, event).expect("event on completion");
+                WaitForSingleObject(event, INFINITE);
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+
+            let mut mapped = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut mapped)).expect("map readback");
+            let words = std::slice::from_raw_parts(mapped as *const u32, sentinels.len() + 1);
+            assert_eq!(words[0], 0x1122_3344, "retired 4 MiB buffer must remain intact on GPU");
+            for (i, &(addr, expected)) in sentinels.iter().enumerate() {
+                assert_eq!(
+                    words[i + 1],
+                    expected,
+                    "cross-boundary GPU read mismatch at title {addr:#x} (offset {:#x})",
+                    addr - c0
+                );
+            }
+            rb.Unmap(0, None);
+            assert!(
+                host.device.GetDeviceRemovedReason().is_ok(),
+                "D3D12 device must remain healthy after cross-boundary read"
+            );
+        }
+        drop((kept_old_buf, s0, r0));
+
+        // Actively-written UAV window protection: never drop/split while a live list holds it.
+        arena.clear_loose();
+        let uav = find(c0 + 0x1000, 0x2000).expect("UAV 4 MiB window");
+        uav.written.store(true, std::sync::atomic::Ordering::Release);
+        let reach = find_reaching(base_ask).expect("reaching alongside active UAV");
+        assert_eq!(reach.span(), (c0, 2 * WINDOW));
+        // While `uav` is held (`strong_count > 1`) and marked written, `!reach` stays on `uav`.
+        let same_uav = find(c0 + 0x1000, 0x2000).expect("active UAV sticks to same buffer");
+        assert!(std::sync::Arc::ptr_eq(&uav, &same_uav));
+        drop((same_uav, uav));
+        // Once no list holds the old UAV copy, sized asks converge to the wider window.
+        let converged = find(c0 + 0x1000, 0x2000).expect("converged window");
+        assert!(std::sync::Arc::ptr_eq(&reach, &converged));
+        drop((converged, reach));
+
+        // Idle previously-written UAV window (`written == true`, `strong_count == 1`,
+        // `!writes_pending()`): must be replaced and removed from `LOOSE`, not leaked.
+        arena.clear_loose();
+        let idle_uav = find(c0 + 0x1000, 0x2000).expect("idle UAV 4 MiB window");
+        idle_uav.written.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(arena.loose_keys(), vec![(c0, WINDOW)]);
+        drop(idle_uav);
+        let grown_uav = find_reaching(base_ask).expect("grown window replacing idle UAV");
+        assert_eq!(grown_uav.span(), (c0, 2 * WINDOW));
+        assert_eq!(
+            arena.loose_keys(),
+            vec![(c0, 2 * WINDOW)],
+            "idle previously-written 4 MiB window must be removed from LOOSE on growth"
+        );
+        drop(grown_uav);
     }
 }
 

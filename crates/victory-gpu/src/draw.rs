@@ -439,6 +439,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Loose-window generation when `fresh_tables` was populated: cleared if a
+    /// loose window is grown or superseded mid-recording so fresh tables
+    /// rebuild on the new host buffer.
+    fresh_loose_gen: u64,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -630,11 +634,13 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    // Last observed `crate::shadow::loose_gen()`.
+    loose_gen: u64,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default(), loose_gen: 0 }
     }
 }
 
@@ -838,9 +844,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     let shadow = if srv { crate::shadow::find_reaching(address) } else { crate::shadow::find(address, 1) }?;
-    let len = shadow
-        .left(address)
-        .min(if srv { limit } else { 1 << 16 });
+    let len = if srv {
+        shadow.root_srv_left(address).min(limit)
+    } else {
+        shadow.left(address).min(1 << 16)
+    };
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
@@ -878,10 +886,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, loose_gen } = &mut *kept;
+    let cur_loose_gen = crate::shadow::loose_gen();
+    let loose_changed = *loose_gen != cur_loose_gen;
+    if loose_changed {
+        *loose_gen = cur_loose_gen;
+    }
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let slots = if all {
+    let mut slots = if all {
         ranges.0.clear();
         host.buffer_slots()
     } else if heap_spread() {
@@ -894,6 +907,27 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else {
         changed
     };
+    if loose_changed && !all {
+        let mut extra: Vec<u32> = ranges
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.as_ref().is_some_and(|(s, _, _)| s.is_window()).then_some(i as u32))
+            .collect();
+        // Also inspect mirrored tabled buffer slots (dropped from `ranges.0`
+        // while `copied_tabled` is active) so they do not stay pinned to a
+        // superseded loose window after `LOOSE_GEN` is consumed.
+        extra.extend(
+            host.buffer_slots()
+                .into_iter()
+                .filter(|&i| host.copied_tabled(i, frame) && host.has_kept_buffer(i)),
+        );
+        if !extra.is_empty() {
+            slots.extend(extra);
+            slots.sort_unstable();
+            slots.dedup();
+        }
+    }
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
@@ -914,14 +948,30 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
     let look = |index: u32| {
-        // A draw's table's: the draw brings what it reads up to date.
+        // A draw's table's: the draw brings what it reads up to date. Still
+        // remirror if a loose window was superseded so a later bindless read
+        // of this slot does not view a retired buffer after `LOOSE_GEN` advances.
         if host.copied_tabled(index, frame) {
+            if loose_changed
+                && host.has_kept_buffer(index)
+                && let Some(handle) = heap.handle(index)
+                && let Some(view) = crate::descriptor::view(handle)
+                && let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(&view)
+                && shadow.is_window()
+                && host.shows_other_buffer(index, &shadow.buffer)
+            {
+                host.remirror_buffer(index, handle, &shadow.buffer);
+            }
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        let view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        if shadow.is_window() && host.shows_other_buffer(index, &shadow.buffer) {
+            host.remirror_buffer(index, handle, &shadow.buffer);
+        }
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -1859,7 +1909,7 @@ impl State {
             Some(s)
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a).min(limit);
+            let len = s.cell_left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
@@ -1914,7 +1964,7 @@ impl State {
                     // not on 16 bytes got a null view at first: the
                     // builder's counters are at such addresses.)
                     let bias = offset & 15;
-                    host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    host.raw_uav_at(index, &s.buffer, offset - bias, s.cell_left(*a).min(limit) + bias);
                 }
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
@@ -1986,9 +2036,9 @@ impl State {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at(index, &s.buffer, offset - bias, s.root_srv_left(*a) + bias);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at(index, &s.buffer, offset, s.root_srv_left(*a));
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -2008,7 +2058,7 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            s.refresh(list, *a, s.root_srv_left(*a));
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3413,7 +3463,7 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            readable_slot(list, u.kind, &view, Some((host, index, handle)));
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -3440,6 +3490,11 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let loose_gen = crate::shadow::loose_gen();
+        if self.fresh_loose_gen != loose_gen {
+            self.fresh_loose_gen = loose_gen;
+            self.fresh_tables.clear();
+        }
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4427,12 +4482,27 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_slot(list, kind, view, None);
+}
+
+fn readable_slot(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    slot: Option<(&crate::descriptor::host::HostHeap, u32, u64)>,
+) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        if let Some((host, index, handle)) = slot
+            && shadow.is_window()
+            && host.shows_other_buffer(index, &shadow.buffer)
+        {
+            host.remirror_buffer(index, handle, &shadow.buffer);
+        }
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as

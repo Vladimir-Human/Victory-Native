@@ -170,6 +170,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free mirror of each slot's kept COM resource pointer (`0`: none),
+    /// updated under `kept[index]` so hot draw and sweep paths can spot when a
+    /// loose window was grown in place without taking the slot mutex.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1750,6 +1754,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2818,8 +2823,9 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            if views.recording != recording || views.loose_gen != crate::shadow::loose_gen() {
                 views.recording = recording;
+                views.loose_gen = crate::shadow::loose_gen();
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
@@ -2916,6 +2922,10 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            if let Some(atom) = self.kept_raw.get(index as usize) {
+                let raw = resource.as_ref().map_or(0, |r| Interface::as_raw(r) as usize);
+                atom.store(raw, std::sync::atomic::Ordering::Release);
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -2923,6 +2933,55 @@ impl HostHeap {
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
+    }
+
+    /// Whether slot `index` currently views any host resource (lock-free fast
+    /// check so `heap_buffer_pass` only inspects already-mirrored tabled slots
+    /// when a loose window is superseded).
+    pub(crate) fn has_kept_buffer(&self, index: u32) -> bool {
+        self.kept_raw
+            .get(index as usize)
+            .is_some_and(|atom| atom.load(std::sync::atomic::Ordering::Acquire) != 0)
+    }
+
+    /// Whether slot `index` currently views a host resource other than
+    /// `buffer` (lock-free fast check for loose window replacement; returns
+    /// `false` for empty/null slots).
+    pub(crate) fn shows_other_buffer(&self, index: u32, buffer: &ID3D12Resource) -> bool {
+        let Some(atom) = self.kept_raw.get(index as usize) else {
+            return false;
+        };
+        let shown = atom.load(std::sync::atomic::Ordering::Acquire);
+        shown != 0 && shown != windows::core::Interface::as_raw(buffer) as usize
+    }
+
+    /// Rebuilds title slot `index` from the record at `handle` when a loose
+    /// memory window was grown/consolidated in place so the descriptor views
+    /// `expected` and retires the superseded buffer via [`HostHeap::keep`].
+    pub(crate) fn remirror_buffer(&self, index: u32, handle: u64, expected: &ID3D12Resource) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG {
+            return;
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let _made = self.made.lock(index);
+        if self.made.get(index) != Some(key) || !self.shows_other_buffer(index, expected) {
+            return;
+        }
+        let Some(view) = view_at(i, generation) else {
+            return;
+        };
+        let kept = make_twinned(&view, self.at(index), self.twin(index));
+        if kept.is_none() {
+            null_for(&view, self.at(index));
+        }
+        self.put(index);
+        self.twin_made(index, kept.is_some() && twinned(&view));
+        self.keep(index, kept.flatten());
     }
 
     /// What slot `index` views.
@@ -6043,6 +6102,79 @@ mod tests {
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
     }
+
+    /// Growing a loose window in place triggers `shows_other_buffer`, and
+    /// `remirror_buffer` atomically re-points the live descriptor slot to the
+    /// wider host buffer while retiring the superseded resource.
+    #[test]
+    fn remirror_buffer_repoints_slot_after_loose_window_growth() {
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const CELL: u64 = 4 << 20;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let span = 2 * CELL;
+        // SAFETY: private 4 MiB-aligned 8 MiB region freed before returning.
+        let raw = unsafe {
+            VirtualAlloc(std::ptr::null(), (span + CELL) as usize, MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!raw.is_null());
+        let base = (raw as u64).next_multiple_of(CELL);
+        // SAFETY: commit both cells inside our reservation.
+        let ok = unsafe { VirtualAlloc(base as *const _, span as usize, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!ok.is_null());
+        let addr = base + 0x1000;
+        let resource: [u32; 14] = [1, 0, 0, 0, 256, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 64, 0, 1, 0]);
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        let view = View::Placed(false, resource, desc);
+        let [i, generation] = crate::descriptor::words_for(view.clone());
+        let slot_mem = [VIEW_TAG, i, generation];
+        let handle = slot_mem.as_ptr() as u64;
+
+        crate::shadow::with_one_window_for_test(true, 2, || {
+            // 1) Mirroring the slot binds the initial 4 MiB loose window.
+            assert!(!heap.has_kept_buffer(0));
+            assert!(heap.mirror(0, handle, true).is_some());
+            assert!(heap.has_kept_buffer(0));
+            let (s0, _, _) = buffer_copy(&view).expect("initial copy");
+            assert_eq!(s0.span(), (base, CELL));
+            assert!(!heap.shows_other_buffer(0, &s0.buffer));
+            assert_eq!(
+                heap.kept_in(0).as_ref().map(Interface::as_raw),
+                Some(Interface::as_raw(&s0.buffer))
+            );
+
+            // 2) Root SRV in the same cell grows the window to 8 MiB in place.
+            let r0 = crate::shadow::find_reaching(base + 0x37_0000).expect("grown copy");
+            assert_eq!(r0.span(), (base, span));
+            let (s1, _, _) = buffer_copy(&view).expect("grown copy via buffer_copy");
+            assert!(std::sync::Arc::ptr_eq(&r0, &s1));
+            assert!(!std::sync::Arc::ptr_eq(&s0, &s1));
+            assert!(heap.shows_other_buffer(0, &s1.buffer));
+
+            // 3) `remirror_buffer` re-points slot 0 to the grown buffer and retires `s0.buffer`.
+            heap.remirror_buffer(0, handle, &s1.buffer);
+            assert!(heap.has_kept_buffer(0));
+            assert!(!heap.shows_other_buffer(0, &s1.buffer));
+            assert_eq!(
+                heap.kept_in(0).as_ref().map(Interface::as_raw),
+                Some(Interface::as_raw(&s1.buffer))
+            );
+            // Second call is a fast no-op.
+            heap.remirror_buffer(0, handle, &s1.buffer);
+            assert!(!heap.shows_other_buffer(0, &s1.buffer));
+        });
+
+        drop(heap);
+        crate::shadow::clear_loose_range_for_test(base, base + span);
+        // SAFETY: releasing our own allocation.
+        unsafe { VirtualFree(raw, 0, MEM_RELEASE) };
+    }
 }
 
 /// What is known of a record a list's tables hold, in that recording of the
@@ -6079,6 +6211,7 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    loose_gen: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6102,7 +6235,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, loose_gen: 0, heap, step, start, made: Default::default() })
         }
     }
 
