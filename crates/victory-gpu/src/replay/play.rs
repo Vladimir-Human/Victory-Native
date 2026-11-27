@@ -427,6 +427,41 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Writes, one line each, every part of a resource whose contents the
+/// capture holds, with a hash of those contents: `--hashes`. Nothing runs
+/// on the card, so two captures of the same moment in two runs can be set
+/// side by side (a texture that holds other bytes in one of them).
+///
+/// Columns: resource, its name, dimension, width x height x depth, levels,
+/// format, flags, first part, parts, bytes, and the first 16 hex digits of
+/// the contents' BLAKE3 (`zero` when they are all zeros), and where it is
+/// placed.
+pub fn hashes(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let folder = find(folder)?;
+    let frame = Frame::read(&folder.join("frame.bin"))?;
+    let by_id: HashMap<u32, usize> = frame.resources.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+    let file = File::open(folder.join("contents.bin"))?;
+    let mut bytes = Vec::new();
+    for c in &frame.contents {
+        let Some(&i) = by_id.get(&c.res) else {
+            continue;
+        };
+        let (r, d) = (&frame.resources[i], &frame.resources[i].desc);
+        let hash = if c.file == ZERO {
+            "zero".to_string()
+        } else {
+            bytes.resize(c.len as usize, 0);
+            read_at(&file, &mut bytes, c.file).context("the capture's contents")?;
+            blake3::hash(&bytes).to_hex()[..16].to_string()
+        };
+        line(&format!(
+            "{}	{}	{}	{}x{}x{}	{}	{}	{:#x}	{}	{}	{}	{hash}	{:?}",
+            c.res, r.name, d.dimension, d.width, d.height, d.depth, d.mips, d.format, d.flags, c.first, c.count, c.len, r.place
+        ));
+    }
+    Ok(())
+}
+
 /// Writes, one line each, the commands of lists (by their place in the
 /// frame), and before them the frame's buffers: `--listing`.
 pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> Result<()> {
@@ -648,6 +683,7 @@ impl Player {
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
             steps.push((what, at.elapsed()));
+            eprintln!("replay: {what} made in {:.1} s", at.elapsed().as_secs_f64());
             *at = Instant::now();
         };
         let mut at = Instant::now();
@@ -657,7 +693,9 @@ impl Player {
         step("pipelines", &mut at);
         player.make_descriptors()?;
         step("descriptors", &mut at);
-        player.load_contents()?;
+        if let Err(e) = player.load_contents() {
+            return Err(e.context(removal(&player.device)));
+        }
         step("contents", &mut at);
         player.make_masters(options.buffers, options.restore)?;
         step("copies to restore from", &mut at);
@@ -767,8 +805,12 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed, and
+        // made not resident (0x800). The host makes such resources resident
+        // when it needs them; a replay never does, and the first copy of
+        // their contents faulted on the card ("device removed" at the
+        // contents step of every capture with one).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -869,6 +911,11 @@ impl Player {
             };
             match (result, made) {
                 (Ok(()), Some(res)) => {
+                    // Named as recorded, with its number: what a removal
+                    // report names ([`removal`]).
+                    let name = windows::core::HSTRING::from(format!("capture resource {}: {}", r.id, r.name));
+                    // SAFETY: a live resource.
+                    let _ = unsafe { res.SetName(&name) };
                     // SAFETY: a live resource.
                     let va = if is_buffer {
                         unsafe { res.GetGPUVirtualAddress() }
@@ -3447,6 +3494,41 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
         at += n as u64;
     }
     Ok(())
+}
+
+/// With `--breadcrumbs`, after the device was removed: where the card
+/// faulted and the allocations there, by name.
+fn removal(device: &ID3D12Device) -> String {
+    let Ok(dred) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+        return "no removal data".to_owned();
+    };
+    let mut text = String::from("removal data");
+    // SAFETY: the runtime's outputs, valid while the device lives; nodes
+    // are walked as linked.
+    unsafe {
+        let reason = device.GetDeviceRemovedReason();
+        text.push_str(&format!(": reason {reason:?}"));
+        if let Ok(fault) = dred.GetPageFaultAllocationOutput1() {
+            text.push_str(&format!("; page fault at {:#x}", fault.PageFaultVA));
+            for (what, head) in [
+                ("inside", fault.pHeadExistingAllocationNode),
+                ("inside freed", fault.pHeadRecentFreedAllocationNode),
+            ] {
+                let mut names = Vec::new();
+                let mut node = head;
+                while let Some(n) = node.as_ref()
+                    && names.len() < 8
+                {
+                    let name =
+                        if n.ObjectNameW.is_null() { "unnamed".to_owned() } else { n.ObjectNameW.to_string().unwrap_or_default() };
+                    names.push(format!("{name} (type {})", n.AllocationType.0));
+                    node = n.pNext;
+                }
+                text.push_str(&format!("; {what} {names:?}"));
+            }
+        }
+    }
+    text
 }
 
 fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {

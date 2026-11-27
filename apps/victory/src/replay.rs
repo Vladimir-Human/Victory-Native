@@ -143,6 +143,10 @@ pub(crate) struct Replay {
     /// capture's `shaders` folder.
     #[arg(long)]
     dump: Option<String>,
+    /// Only write every resource part the capture holds the contents of,
+    /// with a hash of them, to compare two captures without running either.
+    #[arg(long)]
+    hashes: bool,
     /// Only write the frame's buffers and the commands of these lists (`3..7`).
     #[arg(long)]
     listing: Option<String>,
@@ -239,6 +243,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             println!("{line}");
         }
         return Ok(());
+    }
+    if r.hashes {
+        return play::hashes(&r.folder, &mut |line| println!("{line}"));
     }
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
