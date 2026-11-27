@@ -6094,6 +6094,11 @@ mod many_askers_tests {
 }
 
 /// Renderer port #7 ([`port_journal`]): the journal's notes in parts.
+/// The standing asking (`ask_once`) is one for the process: the tests that
+/// set it up and end it take turns, or one ends the other's in the middle.
+#[cfg(test)]
+pub(crate) static ONCE_IN_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod port7_tests {
     use super::*;
@@ -6251,6 +6256,7 @@ mod port7_tests {
 
     /// `port`: 1, renderer port #7 on in all threads; 2, in every other.
     fn askers_and_a_submission(port: u8) {
+        let _turn = ONCE_IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 48;
         const HALF: usize = PAGES / 2;
@@ -6429,6 +6435,7 @@ mod refresh_fast_tests {
 
     #[test]
     fn nothing_new_clean_and_once_standing_follow_writes_and_ask_once() {
+        let _turn = super::ONCE_IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 8;
         // SAFETY: fresh write-watched allocation of our own, freed at the end.
