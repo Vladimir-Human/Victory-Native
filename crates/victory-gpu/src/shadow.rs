@@ -6343,6 +6343,7 @@ mod refresh_fast_tests {
     #[test]
     #[ignore]
     fn bench_nothing_new_frame() {
+        let _turn = crate::watch::ONCE_IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
