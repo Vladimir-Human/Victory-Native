@@ -9422,6 +9422,10 @@ impl Meter {
                          hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                     );
                 }
+                let left_out = crate::descriptor::host::LEVELS_LEFT_OUT.load(Ordering::Relaxed);
+                if left_out > 0 {
+                    tracing::info!("slots whose view asks for levels the host copy does not hold, since the start: {left_out}");
+                }
                 let [replaced, held] = [0, 1].map(|i| crate::resource::REPLACED_HELD[i].load(Ordering::Relaxed));
                 if replaced > 0 {
                     tracing::info!(

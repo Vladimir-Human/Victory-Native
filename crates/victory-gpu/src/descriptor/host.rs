@@ -4404,6 +4404,29 @@ fn make_twinned(
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
+                    // Measurement (porcelain skin under study): a view that
+                    // asks for levels the host copy does not hold shows
+                    // smaller ones instead.
+                    if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+                        // SAFETY: the member its dimension says.
+                        let asked = unsafe { desc.Anonymous.Texture2D.MostDetailedMip };
+                        if asked < copy.base {
+                            let n = LEVELS_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if n < 300 || n.is_power_of_two() {
+                                // SAFETY: a live resource.
+                                let d = unsafe { texture.GetDesc() };
+                                tracing::warn!(
+                                    ?resource,
+                                    asked,
+                                    held_from = copy.base,
+                                    width = d.Width,
+                                    height = d.Height,
+                                    format = d.Format.0,
+                                    "a slot's view asks for levels its host copy does not hold: it shows smaller ones"
+                                );
+                            }
+                        }
+                    }
                     from_base(desc, copy.base);
                 }
                 // Made whole from the store: all its levels.
@@ -4564,6 +4587,10 @@ fn show_prefilled(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, levels: u32) {
     t.MostDetailedMip = 0;
     t.ResourceMinLODClamp = 0.0;
 }
+
+/// Since the start: slots made with a view asking for levels its host copy
+/// does not hold (measurement).
+pub(crate) static LEVELS_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The view `desc` of a texture, of a host copy of its levels from `base`
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
