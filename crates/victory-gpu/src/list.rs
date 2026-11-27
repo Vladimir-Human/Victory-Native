@@ -902,10 +902,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
-        if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
-        ) {
+        let to = crate::resource::host_resource(dst);
+        let from = crate::resource::host_resource(src);
+        #[cfg(feature = "diagnostics")]
+        if (to.is_none() || from.is_none()) && crate::resource::texture_memory(dst).is_some() {
+            crate::texture::missing_copy_resource("CopyResource", dst, src, to.is_none());
+        }
+        if let (Some(to), Some(from)) = (to, from) {
             if unlike(dst, src) {
                 return;
             }
@@ -1001,6 +1004,10 @@ extern "system" fn copy_texture_region(
             return;
         };
         let Some(to) = crate::resource::host_resource(dst.resource) else {
+            #[cfg(feature = "diagnostics")]
+            if crate::resource::texture_memory(dst.resource).is_some() {
+                crate::texture::missing_copy_resource("CopyTextureRegion", dst.resource, src.resource, true);
+            }
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1074,6 +1081,8 @@ extern "system" fn copy_texture_region(
             _upload = buffer;
         } else {
             let Some(texture) = crate::resource::host_resource(src.resource) else {
+                #[cfg(feature = "diagnostics")]
+                crate::texture::missing_copy_resource("CopyTextureRegion", dst.resource, src.resource, false);
                 return;
             };
             // The same subresource of one host texture on both sides (two
@@ -1271,12 +1280,16 @@ extern "system" fn resolve(
     format: u32,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
-        )
-    {
+    if let Some(list) = host_list(this) {
+        let to = crate::resource::host_resource(dst);
+        let from = crate::resource::host_resource(src);
+        let (Some(to), Some(from)) = (to, from) else {
+            #[cfg(feature = "diagnostics")]
+            if crate::resource::texture_memory(dst).is_some() {
+                crate::texture::missing_copy_resource("ResolveSubresource", dst, src, to.is_none());
+            }
+            return;
+        };
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,

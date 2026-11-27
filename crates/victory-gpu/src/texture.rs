@@ -545,13 +545,34 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+static HOST_WRITTEN: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
 
-/// A host copy or resolve writes `resource`.
+/// Records an allocation failure at a texture-producing command. A later
+/// allocation cannot reconstruct the missing command's output.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn missing_copy_resource(op: &'static str, dst: This, src: This, destination_missing: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    let skipped = SKIPPED.fetch_add(1, Relaxed) + 1;
+    tracing::debug!(op, ?dst, ?src, destination_missing, skipped, "GPU texture copy missed its source or destination");
+    if skipped.is_power_of_two() {
+        tracing::warn!(op, ?dst, ?src, destination_missing, skipped, "GPU texture copy skipped: host resource unavailable");
+    }
+}
+
+/// Advances the number of writes recorded for one live title resource.
+fn record_texture_write(writes: &mut std::collections::HashMap<usize, u64>, resource: usize) -> u64 {
+    let generation = writes.entry(resource).or_default();
+    *generation = generation.saturating_add(1);
+    *generation
+}
+
+/// A host copy or resolve records a write to `resource`.
+/// The generation counts recording, not submission or GPU completion.
 pub(crate) fn host_written(resource: This) {
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        record_texture_write(set.get_or_insert_with(Default::default), resource as usize) == 1
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -610,6 +631,24 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
+/// Reports a change of host allocation for a texture with recorded GPU writes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_content_allocation(resource: This, serial: u64, replaced: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static REPLACED: AtomicU64 = AtomicU64::new(0);
+    static REMADE: AtomicU64 = AtomicU64::new(0);
+    let generation = HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|writes| writes.get(&(resource as usize)).copied());
+    if let Some(generation) = generation {
+        let counter = if replaced { &REPLACED } else { &REMADE };
+        let count = counter.fetch_add(1, Relaxed) + 1;
+        tracing::warn!(?resource, serial, generation, replaced, count, "host allocation changed for a GPU-written texture");
+    }
+}
+
 /// Whether the host GPU wrote `resource` by a copy or resolve
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
@@ -618,7 +657,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+        .is_some_and(|set| set.contains_key(&resource))
 }
 
 /// The title released a resource.
@@ -736,7 +775,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
+        .is_some_and(|set| set.contains_key(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
@@ -2302,5 +2341,19 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod content_generation_tests {
+    #[test]
+    fn recorded_texture_writes_are_per_resource_lifetime() {
+        let mut writes = std::collections::HashMap::new();
+        assert_eq!(super::record_texture_write(&mut writes, 16), 1);
+        assert_eq!(super::record_texture_write(&mut writes, 32), 1);
+        assert_eq!(super::record_texture_write(&mut writes, 16), 2);
+        writes.remove(&16);
+        assert_eq!(super::record_texture_write(&mut writes, 16), 1);
+        assert_eq!(writes[&32], 1);
     }
 }
