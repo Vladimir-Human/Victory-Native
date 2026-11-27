@@ -69,12 +69,9 @@ pub(crate) struct Staging {
     memory: *const u8,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
-    /// uploaded it, and whether one has uploaded it at all: a list records
-    /// the upload only then. (Every list that sampled a title texture
-    /// uploaded all of it again, changed or not: 5,411 subresource copies
-    /// of 1,120 textures in one frame of run 18.)
-    dirty: std::sync::atomic::AtomicBool,
-    uploaded: std::sync::atomic::AtomicBool,
+    /// uploaded it, whether one has uploaded it at all, and whether recent
+    /// changes keep it from taking the `TexSkipped` early return.
+    upload: UploadGate,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -107,6 +104,69 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+}
+
+/// Tracks whether a texture's host copy is up to date with its staging
+/// buffer and whether recent changes keep it from taking the `TexSkipped`
+/// early return (which otherwise delivers the next change a frame — or, in a
+/// video ring, a full ring cycle — late, showing an older frame in between).
+struct UploadGate {
+    dirty: std::sync::atomic::AtomicBool,
+    uploaded: std::sync::atomic::AtomicBool,
+    /// Number of times the texture has been detiled. Only a change after the
+    /// initial detile marks the texture hot, so static textures keep taking
+    /// `TexSkipped`.
+    detiles: std::sync::atomic::AtomicU64,
+    /// While `frame < hot_until` (and [`hot_textures`] is enabled),
+    /// [`upload_from`] keeps recording `CopyTextureRegion` even when `dirty`
+    /// is false so a repeated video frame cannot make the next ring cycle
+    /// show a stale frame.
+    hot_until: std::sync::atomic::AtomicU64,
+}
+
+impl UploadGate {
+    fn new() -> Self {
+        Self {
+            dirty: std::sync::atomic::AtomicBool::new(true),
+            uploaded: std::sync::atomic::AtomicBool::new(false),
+            detiles: std::sync::atomic::AtomicU64::new(0),
+            hot_until: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn can_skip(&self, frame: u64, hot_enabled: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.uploaded.load(Relaxed)
+            && !self.dirty.load(Relaxed)
+            && !(hot_enabled && frame < self.hot_until.load(Relaxed))
+    }
+
+    fn mark_dirty(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn note_uploaded(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.uploaded.store(true, Relaxed);
+        self.dirty.store(false, Relaxed);
+    }
+
+    fn note_detiled(&self, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.dirty.store(true, Relaxed);
+        if self.detiles.fetch_add(1, Relaxed) >= 1 {
+            self.hot_until.store(frame.saturating_add(HOT_FRAMES), Relaxed);
+        }
+    }
+
+    fn is_uploaded(&self) -> bool {
+        self.uploaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -771,7 +831,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // this list's submission, and uploaded by this list.
     if staging.on_demand && staging.judgement() != staging.judged() {
         staging.forget();
-        staging.dirty.store(true, Relaxed);
+        staging.upload.mark_dirty();
     }
     // Levels on demand: the last upload left a held level without tiles
     // (the card had no room, or no heap could be had), and nothing else
@@ -784,7 +844,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if since != 0 && crate::host::long_ago(since, 1000, 2) {
             if crate::resource::room_lately() {
                 staging.waiting.store(0, Relaxed);
-                staging.dirty.store(true, Relaxed);
+                staging.upload.mark_dirty();
                 crate::tiles::STATS[10].fetch_add(1, Relaxed);
             } else {
                 staging.waiting.store(crate::host::moment().max(1), Relaxed);
@@ -794,8 +854,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
-    // frame was recorded before that check).
-    if staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    // frame was recorded before that check). Textures that recently changed
+    // stay out of this shortcut (`UploadGate::can_skip`) so a repeated video
+    // frame in a multi-texture ring does not cause the next cycle to draw a
+    // stale frame.
+    if staging.upload.can_skip(crate::frame::current(), hot_textures()) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -813,7 +876,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    if crate::pool::on() && !staging.upload.is_uploaded() {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -896,8 +959,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     {
         let staging = staging.clone();
         list.defer_host(move || {
-            staging.uploaded.store(true, Relaxed);
-            staging.dirty.store(false, Relaxed);
+            staging.upload.note_uploaded();
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1496,7 +1558,7 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.upload.note_detiled(crate::frame::current());
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -1602,10 +1664,9 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 /// buffer, and whether it was detiled since. None: it has none.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
-    use std::sync::atomic::Ordering::Relaxed;
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
-    Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
+    Some((staging.upload.is_uploaded(), staging.upload.is_dirty()))
 }
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
@@ -1940,8 +2001,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         shape: desc.shape(),
         memory,
         last: Mutex::default(),
-        dirty: std::sync::atomic::AtomicBool::new(true),
-        uploaded: std::sync::atomic::AtomicBool::new(false),
+        upload: UploadGate::new(),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -1951,6 +2011,74 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod upload_gate_tests {
+    use super::{HOT_FRAMES, UploadGate};
+
+    #[test]
+    fn static_texture_skips_after_initial_upload() {
+        let gate = UploadGate::new();
+        assert!(!gate.can_skip(1, true), "first use must upload");
+        gate.note_uploaded();
+        gate.note_detiled(1);
+        assert!(gate.is_uploaded() && gate.is_dirty());
+        assert!(!gate.can_skip(2, true), "dirty after initial detile");
+        gate.note_uploaded();
+        // Unchanged hash on frame 2: no detile.
+        assert!(!gate.is_dirty());
+        assert!(gate.can_skip(3, true), "static texture still takes TexSkipped");
+    }
+
+    #[test]
+    fn video_ring_never_skips_after_repeated_frame() {
+        let ring = [UploadGate::new(), UploadGate::new(), UploadGate::new()];
+        // First cycle (frames 1..=3): initial detile of each slot.
+        for (i, slot) in ring.iter().enumerate() {
+            let frame = (i + 1) as u64;
+            assert!(!slot.can_skip(frame, true));
+            slot.note_uploaded();
+            slot.note_detiled(frame);
+        }
+        // Second cycle (frames 4..=6): each slot changes -> becomes hot.
+        for (i, slot) in ring.iter().enumerate() {
+            let frame = (i + 4) as u64;
+            assert!(!slot.can_skip(frame, true));
+            slot.note_uploaded();
+            slot.note_detiled(frame);
+        }
+        // Frame 7: slot 0 is sampled with a repeated video frame (no detile).
+        assert!(!ring[0].can_skip(7, true));
+        ring[0].note_uploaded();
+        assert!(!ring[0].is_dirty());
+        // Frame 10: next ring cycle for slot 0 after decoder writes a new frame.
+        // Without the hot window, `uploaded && !dirty` would skip CopyTextureRegion
+        // and display slot 0's 3-frame-old picture (backward jump).
+        assert!(!ring[0].can_skip(10, true), "hot ring slot must not skip upload");
+        ring[0].note_uploaded();
+        ring[0].note_detiled(10);
+        // Hot window refreshed to 10 + HOT_FRAMES.
+        ring[0].note_uploaded();
+        assert!(!ring[0].can_skip(10 + HOT_FRAMES - 1, true));
+        assert!(ring[0].can_skip(10 + HOT_FRAMES, true));
+    }
+
+    #[test]
+    fn hot_texture_cools_down_and_respects_disable_flag() {
+        let gate = UploadGate::new();
+        gate.note_uploaded();
+        gate.note_detiled(10);
+        gate.note_uploaded();
+        gate.note_detiled(12);
+        gate.note_uploaded();
+        assert!(!gate.is_dirty());
+        assert!(!gate.can_skip(12 + HOT_FRAMES - 1, true));
+        assert!(gate.can_skip(12 + HOT_FRAMES - 1, false), "VICTORY_TEXTURE_HOT=0 disables hot uploads");
+        assert!(gate.can_skip(12 + HOT_FRAMES, true), "cools down after HOT_FRAMES");
+        gate.mark_dirty();
+        assert!(!gate.can_skip(12 + HOT_FRAMES + 5, true), "explicit mark_dirty still forces upload");
+    }
 }
 
 #[cfg(test)]
