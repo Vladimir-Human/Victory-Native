@@ -32,3 +32,34 @@ pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
 pub fn runtime_dir() -> Option<std::path::PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("D3D12"))
 }
+
+/// Returns the staged `D3D12Core.dll` inside `dir` if both the folder and DLL
+/// exist; `None` means Windows will fall back to its in-box D3D12 runtime.
+pub fn staged_core(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dll = dir.join("D3D12Core.dll");
+    dll.is_file().then_some(dll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_core_handles_absent_and_present_runtime_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-agility-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(staged_core(&dir).is_none(), "absent folder falls back to in-box runtime");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(staged_core(&dir).is_none(), "folder without D3D12Core.dll returns None");
+
+        let dll = dir.join("D3D12Core.dll");
+        std::fs::write(&dll, b"").unwrap();
+        assert_eq!(staged_core(&dir), Some(dll));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

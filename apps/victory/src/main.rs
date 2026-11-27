@@ -195,8 +195,14 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     // D3D12 reads the Agility exports off the executable; on Windows 10 they
-    // are what gets it past shader model 6.5.
-    let _ = agility::runtime_dir();
+    // are what gets it past shader model 6.5. When the D3D12 folder is absent,
+    // D3D12 falls back to the in-box runtime.
+    if let Some(dir) = agility::runtime_dir() {
+        match agility::staged_core(&dir) {
+            Some(dll) => tracing::debug!(path = %dll.display(), "D3D12 Agility SDK runtime staged"),
+            None => tracing::debug!(dir = %dir.display(), "D3D12 Agility SDK folder absent; using in-box D3D12 runtime"),
+        }
+    }
     match cli.command {
         Command::Inspect {
             file,
@@ -303,4 +309,3 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     );
     Ok(all)
 }
-
