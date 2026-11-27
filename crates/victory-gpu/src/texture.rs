@@ -386,6 +386,23 @@ fn no_wait() -> bool {
 /// 2,382 had zeros in the first level shown; 137 of that frame's 787 repeated
 /// uploads put zeros over a filled level (run pic1-1; 68,700 refreshes left
 /// in the 150 s of world of run play1).
+/// Whether the one read of a texture picked by index ([`once`]) waits for
+/// the runtime to finish remapping title memory even with [`no_wait`]
+/// (`VICTORY_TEXTURE_ONCE_WAIT=0`: it does not, as before, and is checked,
+/// [`Staging::check_once`]).
+///
+/// Such a texture is read once and never refreshed again, so a read that
+/// went without waiting keeps whatever it saw.
+fn once_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// Since the start, with [`once_waits`] off: read-once textures read
+/// without waiting for a remapping, and of them those whose memory held
+/// other bytes once the remapping was over.
+pub(crate) static ONCE_UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 fn fill_unlocked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FILL").is_none_or(|v| v != "0"))
@@ -1312,12 +1329,16 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() {
+        let _mapped = if no_wait() && !(alone && once_waits()) {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
-                return self.refresh_unlocked(last, size);
+                let read = self.refresh_unlocked(last, size);
+                if alone {
+                    self.check_once(last, size);
+                }
+                return read;
             };
             mapped
         } else {
@@ -1425,6 +1446,28 @@ impl Staging {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
             0
+        }
+    }
+
+    /// Measurement for [`once_waits`] off: a read-once texture just read
+    /// without waiting for the runtime's remapping is read again once the
+    /// remapping is over, and the two are compared (`ONCE_UNLOCKED`). The
+    /// staging buffer keeps the first read: this changes no picture.
+    fn check_once(&self, last: &Last, size: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        ONCE_UNLOCKED[0].fetch_add(1, Relaxed);
+        let _mapped = crate::watch::title_memory_reading();
+        let now = with_read(size, |read| {
+            crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            digest(read)
+        });
+        if last.hash != Some(now) {
+            ONCE_UNLOCKED[1].fetch_add(1, Relaxed);
+            tracing::warn!(
+                address = format_args!("{:#x}", self.memory as usize),
+                bytes = size,
+                "a texture picked by index, read once while the runtime was remapping title memory, holds other bytes                  once the remapping is over: its one upload shows what the read saw"
+            );
         }
     }
 

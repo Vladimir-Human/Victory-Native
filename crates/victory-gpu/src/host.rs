@@ -9422,6 +9422,12 @@ impl Meter {
                          hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                     );
                 }
+                let [once_read, once_other] = [0, 1].map(|i| crate::texture::ONCE_UNLOCKED[i].load(Ordering::Relaxed));
+                if once_read > 0 {
+                    tracing::info!(
+                        "textures picked by index read once without waiting for a remapping, since the start                          (VICTORY_TEXTURE_ONCE_WAIT=0): {once_read}, of them {once_other} with other bytes once it was over"
+                    );
+                }
                 let [through, left, filled, short] =
                     [0, 1, 2, 3].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if through + left + filled > 0.0 {
