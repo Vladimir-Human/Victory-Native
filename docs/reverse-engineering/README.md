@@ -22,8 +22,11 @@ refresh (victory-gpu/src/texture.rs:1242) are the other ends of this trace.
 The run notes on f6c73df supersede the initial #125 attribution. The
 porcelain symptom occurred with neither #72 nor #125 present, and
 blocking texture reads through remap correlated with a clean result.
-The candidate is the one-shot staging path accepting an intermediate
-mapping. Establish separately the order of map, decompression completion,
+The old-mapping hypothesis was tested in old0a. All 5,890 one-shot reads
+matched the bytes after the remap. NO_WAIT still correlates with the
+artifact (4/5 versus 0/3). Follow the producer and fence before the bake.
+The next hypothesis is a first read before queued work fills the source.
+Establish separately the order of map, decompression completion,
 descriptor publication and first sample, including changes of mip range.
 
 ## Follow-up targets
