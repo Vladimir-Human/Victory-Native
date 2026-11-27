@@ -36,7 +36,7 @@ descriptor publication and first sample, including changes of mip range.
    before comparing with the port 1 candidate.
 
 These are investigation anchors from Victory source and run notes.
-No new engine RVAs or structures have been verified yet.
+Import table RVAs below are verified. Engine caller RVAs and structures remain open.
 
 ## Local setup
 
@@ -44,3 +44,23 @@ A Temurin JDK 21 was already installed. WinGet did not return a Ghidra
 package. The official Ghidra 12.1.4 release supports JDK 21 and its archive
 was verified against the published SHA-256. The project and analysis
 scratch directory are outside this repository.
+
+## Verified import anchors
+
+Read directly from the PE32+ import directory in build 1.0.2.1. Preferred
+image base is 0x140000000 and the import directory starts at +0x6791ab4.
+These are IAT slots, not callers.
+
+| Import | IAT RVA |
+|---|---|
+| XMemMapPhysicalPages | +0x6793a40 |
+| XMemMapPhysicalPagesScatter | +0x6793a48 |
+| XMemVirtualAlloc | +0x6793a58 |
+| VirtualFree | +0x6793a70 |
+| DStorageGetFactory | +0x6793fb8 |
+
+Correlate callers of the mapping imports with DirectStorage request
+construction or GPU copy/decode command recording. Trace the associated
+completion token and wait through to the descriptor published for each
+bake input. The presence of a DirectStorage import does not identify the
+producer of any particular texture.
