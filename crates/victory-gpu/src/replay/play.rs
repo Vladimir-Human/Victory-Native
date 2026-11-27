@@ -427,6 +427,40 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Writes, one line each, every part of a resource whose contents the
+/// capture holds, with a hash of those contents: `--hashes`. Nothing runs
+/// on the card, so two captures of the same moment in two runs can be set
+/// side by side (a texture that holds other bytes in one of them).
+///
+/// Columns: resource, its name, dimension, width x height x depth, levels,
+/// format, flags, first part, parts, bytes, and the first 16 hex digits of
+/// the contents' BLAKE3 (`zero` when they are all zeros).
+pub fn hashes(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let folder = find(folder)?;
+    let frame = Frame::read(&folder.join("frame.bin"))?;
+    let by_id: HashMap<u32, usize> = frame.resources.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+    let file = File::open(folder.join("contents.bin"))?;
+    let mut bytes = Vec::new();
+    for c in &frame.contents {
+        let Some(&i) = by_id.get(&c.res) else {
+            continue;
+        };
+        let (r, d) = (&frame.resources[i], &frame.resources[i].desc);
+        let hash = if c.file == ZERO {
+            "zero".to_string()
+        } else {
+            bytes.resize(c.len as usize, 0);
+            read_at(&file, &mut bytes, c.file).context("the capture's contents")?;
+            blake3::hash(&bytes).to_hex()[..16].to_string()
+        };
+        line(&format!(
+            "{}	{}	{}	{}x{}x{}	{}	{}	{:#x}	{}	{}	{}	{hash}",
+            c.res, r.name, d.dimension, d.width, d.height, d.depth, d.mips, d.format, d.flags, c.first, c.count, c.len
+        ));
+    }
+    Ok(())
+}
+
 /// Writes, one line each, the commands of lists (by their place in the
 /// frame), and before them the frame's buffers: `--listing`.
 pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> Result<()> {
