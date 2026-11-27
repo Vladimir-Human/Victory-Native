@@ -224,6 +224,19 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
+/// Since the start: bake draws whose pass before them left slots due or
+/// did not run ([`bake_short`]).
+pub(crate) static BAKES_SHORT: AtomicU64 = AtomicU64::new(0);
+
+/// Notes a draw of the title's bake whose pass before it left slots it may
+/// read unmade: what such a bake reads of them is nothing, and it stays.
+/// Measured to find whether glossy skin comes from it (2026-11-27): every
+/// one is logged, with the frame, to match against the video.
+fn bake_short(frame: u64, why: &'static str, due: usize, looked: usize) {
+    let n = BAKES_SHORT.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::warn!(frame, so_far = n, due, looked, why, "a draw of the title's bake runs before its pass served every due slot");
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2109,6 +2122,11 @@ impl State {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+        if bake && left == 0 {
+            // Measured, not changed (2026-11-27, glossy skin under study):
+            // a bake whose frame allowance is spent gets no pass.
+            bake_short(crate::frame::current(), "the frame's bake allowance is spent: no pass", 0, 0);
+        }
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
@@ -2404,11 +2422,17 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        // Why the pass left slots due, for a bake (measured, `bake_short`).
+        let mut short: Option<&'static str> = None;
+        let due_count = due.len();
+        let mut looked = 0usize;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
+                short = Some(if began.elapsed() > span { "the pass's time ran out" } else { "the pass's bytes ran out" });
                 break;
             }
+            looked += 1;
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -2526,6 +2550,9 @@ impl State {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
+                    if required {
+                        short.get_or_insert("the card has no room");
+                    }
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2553,6 +2580,7 @@ impl State {
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
                 served = false;
+                short = Some("residency refused the pass");
                 break;
             }
             // A slot that shows the texture by an earlier view of it (one
@@ -2660,6 +2688,7 @@ impl State {
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
                 served = false;
+                short = Some("a staging buffer was refused or put off");
                 break;
             }
             if let Some((since, waited, away)) = host.texture_slot_since(index) {
@@ -2752,6 +2781,9 @@ impl State {
         }
         if baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        if required && let Some(why) = short {
+            bake_short(frame, why, due_count, looked);
         }
     }
 
