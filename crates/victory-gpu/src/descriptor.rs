@@ -1577,7 +1577,43 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        #[cfg(feature = "diagnostics")]
+        view_levels(&resource, &desc);
         record(handle, View::Placed(false, resource, desc));
+    }
+}
+
+/// Measurement (porcelain skin under study, `VICTORY_VIEW_LEVELS=1`): each
+/// time the title's view of a placed 2D texture of 512 texels or more
+/// starts at another level than its view before, a line with the
+/// texture's address, size, format and both levels.
+#[cfg(feature = "diagnostics")]
+fn view_levels(resource: &[u32; 14], desc: &[u32; 16]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_LEVELS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    const TEXTURE_2D: u32 = 3;
+    if resource[0] != TEXTURE_2D || resource[4] < 512 {
+        return;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let first = crate::resource::first_mip(desc);
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<(u64, u32, u32), u32>>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (address, resource[4], resource[8]);
+    let before = last.get_or_insert_with(Default::default).insert(key, first);
+    if before != Some(first) {
+        tracing::info!(
+            address = format_args!("{address:#x}"),
+            width = resource[4],
+            height = resource[6],
+            format = resource[8],
+            levels = resource[7] >> 16,
+            first,
+            before = ?before,
+            "the title's view of a placed texture starts at another level"
+        );
     }
 }
 
