@@ -434,8 +434,8 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
 ///
 /// Columns: resource, its name, dimension, width x height x depth, levels,
 /// format, flags, first part, parts, bytes, and the first 16 hex digits of
-/// the contents' BLAKE3 (`zero` when they are all zeros), and where it is
-/// placed.
+/// the contents' BLAKE3 (`zero` when they are all zeros), where it is
+/// placed, and where its contents lie in `contents.bin`.
 pub fn hashes(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
     let folder = find(folder)?;
     let frame = Frame::read(&folder.join("frame.bin"))?;
@@ -455,8 +455,8 @@ pub fn hashes(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
             blake3::hash(&bytes).to_hex()[..16].to_string()
         };
         line(&format!(
-            "{}	{}	{}	{}x{}x{}	{}	{}	{:#x}	{}	{}	{}	{hash}	{:?}",
-            c.res, r.name, d.dimension, d.width, d.height, d.depth, d.mips, d.format, d.flags, c.first, c.count, c.len, r.place
+            "{}	{}	{}	{}x{}x{}	{}	{}	{:#x}	{}	{}	{}	{hash}	{:?}	{}",
+            c.res, r.name, d.dimension, d.width, d.height, d.depth, d.mips, d.format, d.flags, c.first, c.count, c.len, r.place, c.file
         ));
     }
     Ok(())
