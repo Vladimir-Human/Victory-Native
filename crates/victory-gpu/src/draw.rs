@@ -2476,18 +2476,20 @@ impl State {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                let (mapped, mapped_hash) = crate::texture::mapped_state(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    // Streamed out: what the slot showed is let go.
-                    host.texture_slot_gone(index);
+                    // Streamed out: what the slot showed is let go (immediately
+                    // under `!room` pressure so `let_go_idle` can reclaim VRAM).
+                    host.texture_slot_gone(index, !room);
                     host.texture_slot_later(index, write, frame, most);
                     continue;
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    let (prev_mapped, prev_hash) = host.texture_slot_mapped_state(index);
+                    if prev_mapped > 0 && mapped == prev_mapped && mapped_hash == prev_hash {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -2495,7 +2497,7 @@ impl State {
                     if !crate::texture::committed(address as *const u8, 1) {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    partly = Some(mapped);
+                    partly = Some((mapped, mapped_hash));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -2523,8 +2525,24 @@ impl State {
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             if !room {
+                // Re-mirroring and re-uploading a texture whose host copy is
+                // already alive takes 0 bytes of new VRAM even if the slot was
+                // temporarily unmade while unmapped.
+                let existing_host_copy = || {
+                    let view = heap.handle(index).and_then(crate::descriptor::view)?;
+                    let res = match view {
+                        View::Placed(false, resource, desc) => {
+                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            crate::resource::placed_known(address, &resource)?
+                        }
+                        View::Shader(object, _) => object as This,
+                        _ => return None,
+                    };
+                    crate::resource::host_resource(res).map(|_| ())
+                };
                 let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                    && (heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+                        || existing_host_copy().is_some());
                 if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
@@ -2622,7 +2640,7 @@ impl State {
                 } else {
                     at_once();
                 }
-                let again = partly.map(|mapped| (frame + 1, mapped));
+                let again = partly.map(|(mapped, mapped_hash)| (frame + 1, mapped, mapped_hash));
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
@@ -2714,8 +2732,8 @@ impl State {
             // more of it is mapped; a texture object at an address the
             // title mapped: again in 120 frames, as before).
             let again = match partly {
-                Some(mapped) => Some((frame + 1, mapped)),
-                None => (!whole).then_some((frame + 120, 0)),
+                Some((mapped, mapped_hash)) => Some((frame + 1, mapped, mapped_hash)),
+                None => (!whole).then_some((frame + 120, 0, 0)),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);

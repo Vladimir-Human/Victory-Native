@@ -1774,10 +1774,12 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// one not there. With neither the first nor the last page committed the
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
-pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+/// How many bytes of `[at, at + len)` are committed, paired with a 64-bit
+/// fingerprint of which sub-ranges are mapped (0 when `bytes == 0`).
+pub(crate) fn mapped_state(at: *const u8, len: usize) -> (u64, u64) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
-        return 0;
+        return (0, 0);
     }
     let start = at as usize;
     let end = start.saturating_add(len);
@@ -1787,19 +1789,21 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // `VICTORY_MAPPED_BY_VIEWS=0`: the host is asked, as before.
     static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
-        && let Some(there) = crate::inplace::shown_bytes(start, len)
+        && let Some(state) = crate::inplace::shown_state(start, len)
     {
-        return there;
+        return state;
     }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
+        return (0, 0);
     }
     if !by_query() {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
             // By page, without the walk: whole pages, cut to the range.
             let (there, _) = readable(start, len, false);
-            return (there as u64 * 4096).min(len as u64);
+            let bytes = (there as u64 * 4096).min(len as u64);
+            let hash = if bytes > 0 { crate::inplace::mix_mapped_run(0, 0, bytes) } else { 0 };
+            return (bytes, hash);
         }
         // By 64 KiB block, one page asked of each: the title's memory is
         // mapped in blocks of that size (the console's page), and the
@@ -1810,18 +1814,32 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         // textures "uploaded in part" kept the pass over the heap's views at
         // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
         const BLOCK: usize = 64 << 10;
-        let mut there = 0u64;
+        let (mut there, mut hash) = (0u64, 0u64);
+        let mut current: Option<(usize, usize)> = None;
         let mut block = start & !(BLOCK - 1);
         while block < end {
             let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
             if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
+                match current {
+                    Some((c_from, c_to)) if c_to == lo => current = Some((c_from, hi)),
+                    Some((c_from, c_to)) => {
+                        there += (c_to - c_from) as u64;
+                        hash = crate::inplace::mix_mapped_run(hash, (c_from - start) as u64, (c_to - start) as u64);
+                        current = Some((lo, hi));
+                    }
+                    None => current = Some((lo, hi)),
+                }
             }
             block = block.saturating_add(BLOCK);
         }
-        return there;
+        if let Some((c_from, c_to)) = current {
+            there += (c_to - c_from) as u64;
+            hash = crate::inplace::mix_mapped_run(hash, (c_from - start) as u64, (c_to - start) as u64);
+        }
+        return (there, hash);
     }
-    let (mut p, mut there) = (start, 0u64);
+    let (mut p, mut there, mut hash) = (start, 0u64, 0u64);
+    let mut current: Option<(usize, usize)> = None;
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1832,11 +1850,27 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
             break;
         }
         if info.State == MEM_COMMIT {
-            there += (next - p) as u64;
+            match current {
+                Some((c_from, c_to)) if c_to == p => current = Some((c_from, next)),
+                Some((c_from, c_to)) => {
+                    there += (c_to - c_from) as u64;
+                    hash = crate::inplace::mix_mapped_run(hash, (c_from - start) as u64, (c_to - start) as u64);
+                    current = Some((p, next));
+                }
+                None => current = Some((p, next)),
+            }
         }
         p = next;
     }
-    there
+    if let Some((c_from, c_to)) = current {
+        there += (c_to - c_from) as u64;
+        hash = crate::inplace::mix_mapped_run(hash, (c_from - start) as u64, (c_to - start) as u64);
+    }
+    (there, hash)
+}
+
+pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    mapped_state(at, len).0
 }
 
 /// The staging state of a title texture, made on first use.
@@ -1961,6 +1995,35 @@ mod title_memory_tests {
     /// the copy as its bytes and then zeros, without a fault; so does
     /// memory a page of which is taken away between two reads, and the
     /// zeros are zeros whatever the read buffer held before.
+    #[test]
+    fn mapped_state_distinguishes_swapped_pages_of_same_size() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        const SIZE: usize = BLOCK * 3;
+        // SAFETY: private reservation owned exclusively by this test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            let (bytes_a, hash_a) = super::mapped_state(base, SIZE);
+            assert_eq!(bytes_a, BLOCK as u64);
+            assert_ne!(hash_a, 0);
+
+            // Swap: unmap block 0 and commit block 2 (same total bytes, different tile).
+            assert_ne!(VirtualFree(base.cast(), BLOCK, MEM_DECOMMIT), 0);
+            assert_eq!(
+                VirtualAlloc(base.add(BLOCK * 2).cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE),
+                base.add(BLOCK * 2).cast()
+            );
+            let (bytes_b, hash_b) = super::mapped_state(base, SIZE);
+            assert_eq!(bytes_b, BLOCK as u64);
+            assert_ne!(hash_b, 0);
+            assert_ne!(hash_a, hash_b, "swapped 64 KiB page must produce a different fingerprint");
+
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     #[test]
     fn an_uncommitted_tail_reads_as_zeros() {
         use windows_sys::Win32::System::Memory::*;
