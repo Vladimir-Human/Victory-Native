@@ -457,24 +457,65 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     runs
 }
 
-/// How many bytes of `[at, at + len)` views of physical pages show; `None`
-/// if no view touches it (nothing is mapped there, or memory of another
-/// kind). The runtime's own record of what it mapped: no question to the
-/// host.
-pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
+/// Mixes a normalized mapped sub-range `[from, to)` into a 64-bit FNV-1a
+/// fingerprint (guaranteed non-zero once any range has been mixed).
+pub(crate) fn mix_mapped_run(hash: u64, from: u64, to: u64) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = if hash == 0 { OFFSET } else { hash };
+    for word in [from, to] {
+        h ^= word;
+        h = h.wrapping_mul(PRIME);
+    }
+    h | 1
+}
+
+/// How many bytes of `[at, at + len)` views of physical pages show, paired
+/// with a fingerprint of the coalesced mapped sub-ranges (so swapping one
+/// 64 KiB page for another at the same total byte count produces a different
+/// fingerprint). `None` if no view touches it.
+pub(crate) fn shown_state(at: usize, len: usize) -> Option<(u64, u64)> {
     let end = at.saturating_add(len);
     let v = views();
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
-    let (mut there, mut any) = (0u64, false);
+    let (mut there, mut hash) = (0u64, 0u64);
+    let mut current: Option<(usize, usize)> = None;
     for (&base, view) in first.into_iter().chain(rest) {
         let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
-        if from < to {
-            there += (to - from) as u64;
-            any = true;
+        if from >= to {
+            continue;
+        }
+        match current {
+            Some((c_from, c_to)) if c_to >= from => {
+                current = Some((c_from, c_to.max(to)));
+            }
+            Some((c_from, c_to)) => {
+                there += (c_to - c_from) as u64;
+                hash = mix_mapped_run(hash, (c_from - at) as u64, (c_to - at) as u64);
+                current = Some((from, to));
+            }
+            None => {
+                current = Some((from, to));
+            }
         }
     }
-    any.then_some(there)
+    if let Some((c_from, c_to)) = current {
+        there += (c_to - c_from) as u64;
+        hash = mix_mapped_run(hash, (c_from - at) as u64, (c_to - at) as u64);
+        Some((there, hash))
+    } else {
+        None
+    }
+}
+
+/// How many bytes of `[at, at + len)` views of physical pages show; `None`
+/// if no view touches it (nothing is mapped there, or memory of another
+/// kind). The runtime's own record of what it mapped: no question to the
+/// host.
+#[cfg(test)]
+pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
+    shown_state(at, len).map(|(bytes, _)| bytes)
 }
 
 /// What of `[at, at + len)` views of physical pages show, in order, pieces

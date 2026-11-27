@@ -981,6 +981,10 @@ struct Waiting {
     /// Bytes of its memory that were mapped when it was last uploaded
     /// without all of it there; 0: not uploaded yet.
     mapped: u64,
+    /// Fingerprint of which sub-ranges were mapped at that partial upload
+    /// (so swapping one 64 KiB page for another at the same total byte count
+    /// is detected and uploaded instead of leaving a black tile).
+    mapped_hash: u64,
     /// For a slot uploaded whole and looked at again
     /// ([`TextureQueue::recheck`]): where its memory is (address, bytes),
     /// the fingerprint it had at the upload, how many looks found it
@@ -1073,7 +1077,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, mapped_hash: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
     }
 
     /// What a slot written again keeps of its wait.
@@ -1192,12 +1196,18 @@ impl TextureQueue {
         back
     }
 
-    /// Slot `index` was uploaded with `mapped` bytes of its memory there,
-    /// not all of it: looked at again from frame `due`.
-    fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
+    /// Slot `index` was uploaded with `mapped` bytes of its memory there
+    /// (mapping fingerprint `mapped_hash`), not all of it: looked at again
+    /// from frame `due`.
+    fn partly_state(&mut self, index: u32, write: u64, due: u64, mapped: u64, mapped_hash: u64) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            (w.due, w.looks, w.mapped, w.mapped_hash) = (due, 0, mapped.max(1), mapped_hash);
         }
+    }
+
+    #[cfg(test)]
+    fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
+        self.partly_state(index, write, due, mapped, 0);
     }
 
     /// Slot `index` was uploaded whole from memory `at` (address, bytes)
@@ -1207,7 +1217,7 @@ impl TextureQueue {
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
+            (w.due, w.looks, w.mapped, w.mapped_hash) = (due, 1, 0, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
         }
     }
@@ -1227,13 +1237,18 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, mapped_hash: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
     }
 
-    /// Bytes of slot `index`'s memory that were mapped at its last upload
-    /// (0: not uploaded, or all of it was).
+    /// Bytes and mapping fingerprint of slot `index`'s memory at its last
+    /// partial upload (`(0, 0)`: not uploaded, or all of it was).
+    fn mapped_state(&self, index: u32) -> (u64, u64) {
+        self.slots.get(&index).map_or((0, 0), |w| (w.mapped, w.mapped_hash))
+    }
+
+    #[cfg(test)]
     fn mapped(&self, index: u32) -> u64 {
-        self.slots.get(&index).map_or(0, |w| w.mapped)
+        self.mapped_state(index).0
     }
 
     /// For the frame line: slots in the queue; of them due at `frame`;
@@ -1976,10 +1991,10 @@ impl HostHeap {
 
     /// The texture view of title slot `index` (as handed out with `write`)
     /// was brought up to date: see [`HostHeap::texture_slot_done`].
-    pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
+    pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64, u64)>) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         match again {
-            Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
+            Some((frame, mapped, mapped_hash)) => textures.partly_state(index, write, frame, mapped, mapped_hash),
             None => textures.done(index, write),
         }
     }
@@ -2023,10 +2038,10 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
     }
 
-    /// Bytes of title slot `index`'s memory that were mapped when it was
-    /// last uploaded in part (0: not uploaded, or whole).
-    pub(crate) fn texture_slot_mapped(&self, index: u32) -> u64 {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).mapped(index)
+    /// Bytes and mapping fingerprint of title slot `index`'s memory at its
+    /// last partial upload (`(0, 0)`: not uploaded, or whole).
+    pub(crate) fn texture_slot_mapped_state(&self, index: u32) -> (u64, u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).mapped_state(index)
     }
 
     /// Takes the ranges of title memory the runtime mapped, unmapped or
@@ -2277,12 +2292,16 @@ impl HostHeap {
     /// books, posters and sleeves for 0.3 to 2 s). Only when it is still
     /// away `AWAY_MS` after it was first found away
     /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
-    pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
+    /// Under VRAM pressure (`pressured == true`), unmapped slots are purged
+    /// immediately (`wait = 0`) so `let_go_idle` can reclaim their host copies
+    /// for mapped textures that need room now.
+    pub(crate) fn texture_slot_gone(&self, index: u32, pressured: bool) -> bool {
         const AWAY_MS: u64 = 3000;
         static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let wait = *WAIT.get_or_init(|| {
+        let configured = *WAIT.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
         });
+        let wait = away_wait_ms(configured, pressured);
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -2295,7 +2314,9 @@ impl HostHeap {
                 Some(&(was, _)) if was == key => {
                     away.remove(&index);
                 }
-                _ if wait == 0 => {}
+                _ if wait == 0 => {
+                    away.remove(&index);
+                }
                 _ => {
                     away.insert(index, (key, now));
                     return false;
@@ -6134,6 +6155,45 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
             made.listed = listed;
         }
     });
+}
+
+/// Wait before an unmapped texture slot is made null (`texture_slot_gone`):
+/// keeps the configured grace window while the card has room, and drops to
+/// zero under VRAM pressure so `let_go_idle` can reclaim its host copy now.
+fn away_wait_ms(configured: u64, pressured: bool) -> u64 {
+    if pressured { 0 } else { configured }
+}
+
+#[cfg(test)]
+mod pressure_mapping_tests {
+    use super::{TextureQueue, away_wait_ms};
+
+    #[test]
+    fn away_wait_drops_to_zero_under_vram_pressure() {
+        assert_eq!(away_wait_ms(3000, false), 3000);
+        assert_eq!(away_wait_ms(3000, true), 0);
+        assert_eq!(away_wait_ms(0, false), 0);
+    }
+
+    #[test]
+    fn partial_mapping_fingerprint_tracks_page_swaps_and_resets_on_change() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 1, false);
+        let due = q.due(1, 8);
+        assert_eq!(due.len(), 1);
+        let write = due[0].1;
+
+        q.partly_state(7, write, 2, 65536, 0x1111);
+        assert_eq!(q.mapped_state(7), (65536, 0x1111));
+
+        // Same mapped byte count with a different fingerprint is distinguishable.
+        q.partly_state(7, write, 3, 65536, 0x2222);
+        assert_eq!(q.mapped_state(7), (65536, 0x2222));
+
+        // A remap notification clears the previous partial fingerprint.
+        q.changed(7, 4, 5);
+        assert_eq!(q.mapped_state(7), (0, 0));
+    }
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:
