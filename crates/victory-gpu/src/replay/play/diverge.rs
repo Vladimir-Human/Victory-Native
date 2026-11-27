@@ -1162,6 +1162,87 @@ impl Player {
         Ok(())
     }
 
+    /// The textures a draw of the title's bindless material shaders (root
+    /// constants of parameter `VICTORY_MATERIAL_PARAM`, 2 by default)
+    /// samples: with the root constants it runs with (those set before it,
+    /// then those its indirect arguments set), the material buffer's slot is
+    /// `(c[8] + 2752) >> 5` and its record starts at byte `c[14]` (pixel
+    /// shader 6695d7f5e3f6d351); each word there is taken as a view heap
+    /// index (`(word << 5) >> 5`, at most 2097151) and what that slot holds
+    /// is said.
+    pub fn material(&mut self, list: u32, command: usize, say: &mut dyn FnMut(String)) -> Result<()> {
+        let mut here = 0;
+        let mut found = None;
+        for (i, s) in self.frame.submits.iter().enumerate() {
+            for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+                if here == list {
+                    found = Some((i, l as usize));
+                }
+                here += 1;
+            }
+        }
+        let Some((submit, l)) = found else {
+            anyhow::bail!("no command list {list}");
+        };
+        let cmds = self.commands[l].clone();
+        let mut c = [0u32; 16];
+        let mut heap = NONE;
+        for k in &cmds[..command] {
+            match k {
+                Cmd::Constants { param, offset, values, .. } if *param == material_param() => {
+                    for (j, x) in values.iter().enumerate() {
+                        if let Some(at) = c.get_mut(*offset as usize + j) {
+                            *at = *x;
+                        }
+                    }
+                }
+                Cmd::Heaps { heaps } => heap = heaps.first().copied().unwrap_or(NONE),
+                _ => {}
+            }
+        }
+        if let Some(Cmd::Indirect { signature, args, at, .. }) = cmds.get(command) {
+            let sig = self.frame.signatures.iter().find(|s| s.id == *signature).cloned();
+            if let Some(sig) = sig {
+                let bytes = self.slice(*args, *at, u64::from(sig.stride))?;
+                let word = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap_or_default());
+                let mut o = 0usize;
+                for a in &sig.args {
+                    let size = match a[0] {
+                        0 | 3 | 4 => 16,
+                        1 => 20,
+                        2 | 10 => 12,
+                        5 => 4 * a[3] as usize,
+                        6..=8 => 8,
+                        9 => 104,
+                        _ => 0,
+                    };
+                    if a[0] == 5 && a[1] == material_param() {
+                        for j in 0..a[3] as usize {
+                            if let Some(at) = c.get_mut(a[2] as usize + j) {
+                                *at = word(o + 4 * j);
+                            }
+                        }
+                    }
+                    say(format!("argument {a:?} at +{o}"));
+                    o += size;
+                }
+            }
+        }
+        say(format!("heap {heap}, root constants {c:x?}"));
+        let slot = (c[8].wrapping_add(2752) >> 5).min(2_097_151);
+        let offset = u64::from(c[14]);
+        let s = self.slot_at(heap, slot, submit);
+        say(format!("material slot {slot} from +{offset}: {}", self.slot_text(&s)));
+        let words = self.view_words(&s, offset / 4, 12)?;
+        for (k, w) in words.iter().enumerate() {
+            let index = ((w << 5) >> 5).min(2_097_151);
+            let t = self.slot_at(heap, index, submit);
+            let text = if t.kind == slot::EMPTY { "never written".into() } else { self.slot_text(&t) };
+            say(format!("  +{:>3} {w:#010x} -> slot {index}: {text}", offset + k as u64 * 4));
+        }
+        Ok(())
+    }
+
     /// A heap slot as it was for a submission.
     fn slot_at(&self, heap: u32, at: u32, submit: usize) -> Slot {
         let late = self.frame.submits[..=submit].iter().rev().find_map(|s| {
@@ -1383,4 +1464,10 @@ impl Reader {
             )
         }
     }
+}
+
+/// The root parameter whose constants hold the material buffer's place
+/// (`--material`).
+fn material_param() -> u32 {
+    std::env::var("VICTORY_MATERIAL_PARAM").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
 }

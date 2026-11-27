@@ -139,6 +139,10 @@ pub(crate) struct Replay {
     /// `<list>:<command>`.
     #[arg(long)]
     slots: Option<String>,
+    /// The textures a draw of the bindless skin material samples, from its
+    /// root constants and material record: `<list>:<command>`.
+    #[arg(long)]
+    material: Option<String>,
     /// Only write the DXIL of pipelines with this in their name to the
     /// capture's `shaders` folder.
     #[arg(long)]
@@ -305,6 +309,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
     };
+    if let Some(text) = &r.material {
+        let (list, command) = text
+            .split_once(':')
+            .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
+            .with_context(|| format!("--material {text}: not <list>:<command>"))?;
+        let mut player = play::Player::load(&r.folder, &options)?;
+        return player.material(list, command, &mut |line| println!("{line}"));
+    }
     if let Some(text) = &r.slots {
         let (list, command) = text
             .split_once(':')
