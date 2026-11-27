@@ -5849,28 +5849,75 @@ fn root_reach_ms() -> u64 {
     *MS.get_or_init(|| std::env::var("VICTORY_ROOT_REACH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
 }
 
+/// What [`recent_reach`] found, by the range it looked at (`from`, `limit`):
+/// the reach and when it was asked.
+type Reaches = BTreeMap<(u64, u64), (u64, std::time::Instant)>;
+static REACHES: std::sync::RwLock<Reaches> = std::sync::RwLock::new(BTreeMap::new());
+/// Counts the title's mapping changes ([`reach_changed`]): a reach asked of
+/// Windows while one came is not kept, it may be from before the change.
+static REACH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// [`committed_reach`], answered from what was found for the same range in
-/// the last [`root_reach_ms`].
+/// the last [`root_reach_ms`], unless the title's mapping changed in that
+/// range since ([`reach_changed`]).
+///
+/// Without that, a reach found before a remap held for up to a second: a
+/// short one kept the undersized copy the window is to fix, a long one
+/// crossed into memory no longer committed.
 fn recent_reach(from: u64, limit: u64) -> u64 {
-    type Found = std::collections::HashMap<(u64, u64), (u64, std::time::Instant)>;
-    static FOUND: std::sync::LazyLock<std::sync::RwLock<Found>> = std::sync::LazyLock::new(Default::default);
     let ms = root_reach_ms();
     if ms == 0 {
         return committed_reach(from, limit);
     }
     let fresh = std::time::Duration::from_millis(ms);
-    if let Some(&(reach, at)) = FOUND.read().unwrap_or_else(|e| e.into_inner()).get(&(from, limit))
+    if let Some(&(reach, at)) = REACHES.read().unwrap_or_else(|e| e.into_inner()).get(&(from, limit))
         && at.elapsed() < fresh
     {
         return reach;
     }
+    let epoch = REACH_EPOCH.load(Ordering::Acquire);
     let reach = committed_reach(from, limit);
-    let mut found = FOUND.write().unwrap_or_else(|e| e.into_inner());
+    let mut found = REACHES.write().unwrap_or_else(|e| e.into_inner());
+    // (Under the lock: a change counted after this is one whose removal
+    // waits for the lock, and finds the entry.)
+    if REACH_EPOCH.load(Ordering::Acquire) != epoch {
+        return reach;
+    }
     if found.len() >= 4096 {
         found.retain(|_, (_, at)| at.elapsed() < fresh);
     }
     found.insert((from, limit), (reach, std::time::Instant::now()));
     reach
+}
+
+/// The title's memory at `[at, at + len)` was (or is about to be) mapped,
+/// unmapped, committed, decommitted or freed (`len` 0: the whole allocation
+/// at `at`, its end not known): every reach [`recent_reach`] found over that
+/// memory is asked of Windows again.
+///
+/// Told before an unmapping or a free as well as after a mapping, so a
+/// same-address remap clears the reach twice; a reach asked between the
+/// notice before a free and the free itself is kept until the next change
+/// there or [`root_reach_ms`].
+pub(crate) fn reach_changed(at: usize, len: usize) {
+    REACH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let (at, end) = (at as u64, if len == 0 { u64::MAX } else { (at as u64).saturating_add(len as u64) });
+    let mut found = REACHES.write().unwrap_or_else(|e| e.into_inner());
+    if found.is_empty() {
+        return;
+    }
+    // A range begins at most `root_window_most` (256 MiB at most) before
+    // its limit.
+    let first = at.saturating_sub(256 << 20);
+    let hit: Vec<(u64, u64)> = found
+        .range((first, 0)..)
+        .map(|(key, _)| *key)
+        .take_while(|&(from, _)| from < end)
+        .filter(|&(_, limit)| limit > at)
+        .collect();
+    for key in hit {
+        found.remove(&key);
+    }
 }
 
 /// The window from `cell` of at least `len` bytes that reaches `reach`,
@@ -6330,6 +6377,39 @@ mod window_tests {
         // SAFETY: the upper 8 MiB of our own commitment, nothing reads it.
         assert_ne!(unsafe { VirtualFree((cell + WINDOW) as *mut _, (8 << 20) as usize, MEM_DECOMMIT) }, 0);
         assert_eq!(super::root_window(cell, cell + 4), (cell, 12 << 20), "the reach was asked of Windows again");
+    }
+
+    /// The title unmaps the memory after a root view's cell and maps less
+    /// at the same address: the window is asked again at once, and does not
+    /// reach into the memory no longer there (the reach found before held
+    /// for `VICTORY_ROOT_REACH_MS`).
+    #[test]
+    fn a_remap_after_a_root_view_ends_its_window_where_the_new_memory_does() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let cell = committed_cell(12 << 20);
+        assert_eq!(super::root_window(cell, cell + 4), (cell, 12 << 20));
+        let after = (cell + WINDOW) as usize;
+        crate::title_memory_unmapping(after, 8 << 20);
+        // SAFETY: the upper 8 MiB of our own commitment, nothing reads it.
+        assert_ne!(unsafe { VirtualFree(after as *mut _, 8 << 20, MEM_DECOMMIT) }, 0);
+        // SAFETY: inside our own reservation.
+        assert!(!unsafe { VirtualAlloc(after as *const _, 4 << 20, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        crate::title_memory_remapped(after, 4 << 20);
+        assert_eq!(super::root_window(cell, cell + 4), (cell, 8 << 20), "the window reaches past the remapped memory");
+    }
+
+    /// The title commits more at the address after a root view's cell: the
+    /// window grows to it at once, not after `VICTORY_ROOT_REACH_MS`.
+    #[test]
+    fn a_commit_after_a_root_view_widens_its_window_at_once() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let cell = committed_cell(WINDOW);
+        assert_eq!(super::root_window(cell, cell + 4), (cell, WINDOW));
+        let after = (cell + WINDOW) as usize;
+        // SAFETY: inside our own reservation.
+        assert!(!unsafe { VirtualAlloc(after as *const _, 8 << 20, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        crate::title_memory_allocated(after, 8 << 20);
+        assert_eq!(super::root_window(cell, cell + 4), (cell, 12 << 20), "the window kept the reach from before the commit");
     }
 }
 
