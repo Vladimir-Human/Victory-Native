@@ -6283,8 +6283,7 @@ mod window_tests {
         assert_eq!(super::root_window(cell + 0x100, cell + 0x104), (cell, 12 << 20), "the root view's window is its cell alone");
     }
 
-    /// What was found committed around a root view is used again within
-    /// `VICTORY_ROOT_REACH_MS` (=0: asked anew every time).
+    /// A decommit without a mapping notice still shortens the next root window.
     #[test]
     fn a_root_view_rechecks_its_reach_after_decommit() {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
@@ -6314,7 +6313,7 @@ mod window_tests {
     }
 
     /// The title commits more at the address after a root view's cell: the
-    /// window grows to it at once, not after `VICTORY_ROOT_REACH_MS`.
+    /// next window includes the newly committed pages.
     #[test]
     fn a_commit_after_a_root_view_widens_its_window_at_once() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
