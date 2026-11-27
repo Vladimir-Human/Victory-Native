@@ -169,18 +169,21 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 1_500;
+    const WARM_MS: u64 = 30_000;
+    const IDLE_MS: u64 = 3_000;
+    const SHORT_MS: u64 = 1_000;
     if budget == 0 {
-        return (IDLE_MS, u64::MAX);
+        return (5_000, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    if used < share(78) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    } else if used < share(85) {
+        (WARM_MS, used.saturating_sub(share(75)))
+    } else if used < share(90) {
+        (IDLE_MS, used.saturating_sub(share(82)))
     } else {
-        (SHORT_MS, used - share(85))
+        (SHORT_MS, used.saturating_sub(share(82)))
     }
 }
 
@@ -631,6 +634,13 @@ fn bury(finished: u64) {
             retired.drain(..n).collect()
         };
         drop(done);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn flush_retired_for_test() {
+    for p in &RETIRED {
+        drop(p.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect::<Vec<_>>());
     }
 }
 
@@ -5849,6 +5859,9 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
+        if !behind && crate::resource::needs_submit_maintenance() {
+            crate::resource::evict_if_pressured();
+        }
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
@@ -6025,6 +6038,8 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
+            let frame = crate::frame::current();
+            runs.iter().for_each(|l| l.stamp_textures(frame, *submitted));
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
@@ -6090,8 +6105,10 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [(&lists[..], ())];
         submitting(2, runs.len());
+        let frame = crate::frame::current();
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
+            runs.iter().for_each(|l| l.stamp_textures(frame, *submitted));
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -6725,6 +6742,13 @@ impl HostList {
                 }
                 (before != wanted).then_some((texture, before))
             }
+        }
+    }
+
+    pub(crate) fn stamp_textures(&self, frame: u64, fence: u64) {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, _, copy) in states.values() {
+            copy.note_submitted(frame, fence);
         }
     }
 
@@ -9103,6 +9127,33 @@ impl Host {
     /// given memory ahead of the list that uploads them).
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
+    }
+
+    pub(crate) fn completed_fence(&self) -> u64 {
+        // SAFETY: plain fence query.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_fenced_for_test(&self, list: &HostList, clear: bool) -> u64 {
+        let mut s = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        *s += 1;
+        list.stamp_textures(crate::frame::current(), *s);
+        if clear {
+            list.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        let cmd: Option<ID3D12CommandList> = list.list.cast().ok();
+        // SAFETY: closed list and our fence under `submitted`.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[cmd]);
+            self.queue.Signal(&self.fence, *s).expect("signal host fence");
+        }
+        *s
     }
 
     /// A buffer in the upload heap, mapped for writing.
@@ -11564,11 +11615,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
-        assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
+        assert_eq!(vram_keep(100 * gib, 77 * gib).0, 600_000);
+        assert_eq!(vram_keep(100 * gib, 82 * gib), (30_000, 7 * gib));
+        assert_eq!(vram_keep(100 * gib, 88 * gib), (3_000, 6 * gib));
+        assert_eq!(vram_keep(100 * gib, 95 * gib), (1_000, 13 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_000, 38 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 

@@ -290,6 +290,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     card_writes(list, placed, to, None);
+    // Mark `placed` GPU-written before state transition/copy so unpinned
+    // eviction (`let_go_idle`, `evict_lru_textures`) never discards its
+    // GPU-copied texels and `upload_from` never overwrites them from title RAM.
+    note_host_written(placed, false);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -547,15 +551,17 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
-/// A host copy or resolve writes `resource`.
-pub(crate) fn host_written(resource: This) {
+/// Records that the host GPU wrote `resource` (by a copy, alias copy, or
+/// resolve). `record_address` also registers its title memory span for
+/// [`placed_in_host_written`] diagnostics on explicit title copies/resolves.
+fn note_host_written(resource: This, record_address: bool) {
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    if record_address && new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
@@ -566,6 +572,11 @@ pub(crate) fn host_written(resource: This) {
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
     }
+}
+
+/// A host copy or resolve writes `resource`.
+pub(crate) fn host_written(resource: This) {
+    note_host_written(resource, true);
 }
 
 /// The title memory of textures the host copied into, by address: bytes
@@ -610,8 +621,8 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
-/// Whether the host GPU wrote `resource` by a copy or resolve
-/// ([`host_written`]): its host copy cannot be made again from title
+/// Whether the host GPU wrote `resource` by a copy, alias copy, or resolve
+/// ([`host_written`], [`alias`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
     HOST_WRITTEN
@@ -1552,10 +1563,14 @@ impl Staging {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
+    let _ = take_staged(resource);
+}
+
+/// Removes and returns a title texture's staging buffer so the caller can
+/// drop it outside locks.
+pub(crate) fn take_staged(resource: This) -> Option<Arc<Staging>> {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
-    }
+    map.as_mut()?.remove(&(resource as usize))
 }
 
 /// Where a staged title texture's memory is: address and bytes.

@@ -4660,14 +4660,28 @@ fn kin(old: &View, new: &View) -> Kin {
 /// showing the one it shows until the new one is made and its upload has run
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension.
+/// same dimension. When left at the default (`1`), drops to `0` under VRAM
+/// pressure (`!resource::room_raw_lately()`) so replaced stale textures release
+/// their descriptor COM references instead of pinning VRAM.
+fn keep_shown_with(explicit: Option<u8>, has_room: bool) -> u8 {
+    match explicit {
+        Some(v) => v,
+        None => u8::from(has_room),
+    }
+}
+
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
         return if on { 2 } else { 0 };
     }
-    static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+    static EXPLICIT: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_KEEP_SHOWN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    });
+    keep_shown_with(explicit, crate::resource::room_raw_lately())
 }
 
 /// Slots that showed a texture and were written with a view of another,
@@ -6140,4 +6154,22 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+#[cfg(test)]
+mod keep_shown_tests {
+    use super::*;
+
+    #[test]
+    fn keep_shown_gates_stale_pinning_under_vram_pressure_while_preserving_explicit_override() {
+        assert_eq!(keep_shown_with(None, true), 1);
+        assert_eq!(keep_shown_with(None, false), 0);
+        assert_eq!(keep_shown_with(Some(0), true), 0);
+        assert_eq!(keep_shown_with(Some(1), false), 1);
+        assert_eq!(keep_shown_with(Some(2), false), 2);
+        // `Kin::Same` stays kept even when `keep_shown` drops to 0 under pressure.
+        assert!(Kin::Same.kept(keep_shown_with(None, false)));
+        assert!(!Kin::Moved.kept(keep_shown_with(None, false)));
+        assert!(!Kin::Sized.kept(keep_shown_with(None, false)));
+    }
 }

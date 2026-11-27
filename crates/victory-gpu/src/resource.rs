@@ -112,7 +112,7 @@ impl ResourceDesc {
         if base > 0 {
             d.width = (d.width >> base).max(1);
             d.height = (d.height >> base).max(1);
-            d.mip_levels -= base as u16;
+            d.mip_levels = d.mip_levels.saturating_sub(base as u16).max(1);
         }
         d
     }
@@ -1166,9 +1166,16 @@ pub(crate) struct HostTexture {
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
+    /// Frame in which this host copy was last asked for or submitted.
+    last_used_frame: std::sync::atomic::AtomicU64,
+    /// Highest host queue fence value of a submission naming this copy.
+    last_fence_value: std::sync::atomic::AtomicU64,
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
+    /// Cleared once [`HOST_TEXTURES`] / [`KINDS`] are decremented (at eviction
+    /// or in `Drop`, whichever comes first).
+    counted: std::sync::atomic::AtomicBool,
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
@@ -1218,7 +1225,7 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 #[cfg(windows)]
 struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
-    /// [`let_go_idle`] and when the title releases the resource.
+    /// [`let_go_idle`], [`evict_lru_textures`], and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
     /// The state and clear value the title created the texture with.
     state: u32,
@@ -1387,20 +1394,24 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.mip_levels > 1 {
         crate::texlate::viewed(this as usize, first);
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((host, _)) = made.as_ref() else {
-        r.host.wanted.fetch_min(first, Relaxed);
-        return;
+    let (staged, old) = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            r.host.wanted.fetch_min(first, Relaxed);
+            return;
+        };
+        if host.base == 0 || host.base <= base_level(&r.desc, first) {
+            return;
+        }
+        r.host.wanted.store(first, Relaxed);
+        // Under the lock, as in `let_go_idle`.
+        let staged = crate::texture::take_staged(this);
+        r.host.grown.store(true, Relaxed);
+        HELD[2].fetch_add(1, Relaxed);
+        (staged, made.take())
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
-        return;
-    }
-    r.host.wanted.store(first, Relaxed);
-    // Under the lock, as in `let_go_idle`.
-    crate::texture::unstage(this);
-    r.host.grown.store(true, Relaxed);
-    HELD[2].fetch_add(1, Relaxed);
-    if let Some(old) = made.take() {
+    drop(staged);
+    if let Some(old) = old {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1560,10 +1571,23 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
+    }
+    let is_alias = fills(&r.desc) && alias_of(this).is_some();
+    let want_fill_room =
+        fills(&r.desc) && make && lru_evict_enabled() && !r.host.refused.load(Relaxed);
+    if want_fill_room
+        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && !room_raw(crate::host::host().and_then(|h| h.video_memory()))
+    {
+        let want = footprint(&r.desc).map_or(16 << 20, |f| f.size.max(4 << 20));
+        let evicted = evict_lru_textures(want);
+        if evicted.evicted_bytes < want {
+            PENDING_WANT_BYTES.fetch_max(want, Release);
+        }
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
@@ -1583,6 +1607,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // view of it starts below level 0. Every other texture, and this
         // one if the card will not have it so, is made as before.
         const TEXTURE_2D: u32 = 3;
+        let placed = r.host.placed.load(Relaxed);
         let mut tiled = None;
         let mut texture = None;
         let shape_fits = fills(&r.desc)
@@ -1590,7 +1615,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if shape_fits && placed && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1615,9 +1640,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
-        let mut base = 0;
+        let mut base = 0u32;
         let mut prefill = None;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && placed && held_only() && !is_alias {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1633,10 +1658,32 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let texture = match texture {
+        let mut texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        if texture.is_none() && lru_evict_enabled() {
+            // Drop per-resource lock across eviction so candidate walks cannot
+            // contend or invert lock order (`TEXTURES -> r.host.made`).
+            drop(made);
+            let want = footprint(&r.desc).map_or(64 << 20, |f| f.size.max(16 << 20));
+            let evicted = evict_lru_textures(want);
+            if evicted.evicted_bytes < want {
+                PENDING_WANT_BYTES.fetch_max(want, Release);
+            }
+            made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = made.clone() {
+                let now = crate::host::moment();
+                if r.host.used.load(Relaxed) != now {
+                    r.host.used.store(now, Relaxed);
+                }
+                existing.0.note_used(now >> 32);
+                return Some(existing);
+            }
+            if evicted.evicted_bytes > 0 {
+                texture = host_texture(&r.desc.from_level(base), r.host.state, clear);
+            }
+        }
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -1685,6 +1732,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
+    if let Some((host, _)) = made.as_ref() {
+        host.note_used(now >> 32);
+    }
     made.clone()
 }
 
@@ -1722,18 +1772,37 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
 #[cfg(windows)]
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    const WITHOUT_BUDGET: u64 = 4 << 30;
+fn budget_override_bytes() -> Option<u64> {
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
+    let env_limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
     });
+    #[cfg(test)]
+    if let override_bytes @ 1.. = TEST_BUDGET_BYTES.load(std::sync::atomic::Ordering::Acquire) {
+        return Some(override_bytes);
+    }
+    env_limit
+}
+
+#[cfg(all(windows, test))]
+static TEST_BUDGET_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+static PENDING_WANT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, test))]
+static TEST_EVICT_MIN_IDLE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(windows)]
+fn room_raw(memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const WITHOUT_BUDGET: u64 = 4 << 30;
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = budget_override_bytes() {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -1751,6 +1820,32 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if room_raw(memory) {
+        return true;
+    }
+    if !lru_evict_enabled() {
+        return false;
+    }
+    // Avoid rescanning `TEXTURES` repeatedly within the same frame and fence
+    // step if an earlier pass found nothing evictable yet.
+    static LAST_DRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fence = crate::host::host().map_or(0, |h| h.completed_fence());
+    let stamp = ((crate::frame::current() & 0xffff_ffff) << 32) | ((fence & 0x7fff_ffff) | 1);
+    if LAST_DRY.load(Relaxed) == stamp {
+        return false;
+    }
+    let outcome = evict_lru_textures(32 << 20);
+    if outcome.evicted_bytes == 0 {
+        PENDING_WANT_BYTES.fetch_max(32 << 20, std::sync::atomic::Ordering::Release);
+        LAST_DRY.store(stamp, Relaxed);
+        return false;
+    }
+    room_raw(crate::host::host().and_then(|h| h.video_memory()).or(memory))
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -1799,6 +1894,23 @@ pub(crate) fn room_lately() -> bool {
         return last & 1 != 0;
     }
     let room = room(crate::host::host().and_then(|h| h.video_memory()));
+    LAST.store((tenth << 1) | u64::from(room), Relaxed);
+    room
+}
+
+/// Side-effect-free [`room_raw`] cached for 100 ms (never triggers
+/// `evict_lru_textures`), safe to call under descriptor `Made` shard locks
+/// (e.g. `descriptor::host::keep_shown`).
+#[cfg(windows)]
+pub(crate) fn room_raw_lately() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = crate::host::now_ms() / 100 + 1;
+    let last = LAST.load(Relaxed);
+    if last >> 1 == tenth {
+        return last & 1 != 0;
+    }
+    let room = room_raw(crate::host::host().and_then(|h| h.video_memory()));
     LAST.store((tenth << 1) | u64::from(room), Relaxed);
     room
 }
@@ -2134,6 +2246,7 @@ pub(crate) fn let_go_idle() {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    let completed_fence = crate::host::host().map_or(u64::MAX, |h| h.completed_fence());
     let mut looked = 0;
     let began = std::time::Instant::now();
     for at in sweep_batch(&all, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
@@ -2152,23 +2265,26 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
+        let (gone, staged) = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                !crate::texture::host_wrote(at)
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    && host.last_fence_value.load(std::sync::atomic::Ordering::Acquire) <= completed_fence
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
+                let staged = crate::texture::take_staged(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
+                (made.take(), staged)
             } else {
-                None
+                (None, None)
             }
         };
+        drop(staged);
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
@@ -2178,6 +2294,7 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
+            host.uncount();
             crate::host::retire(host);
         }
     }
@@ -2332,6 +2449,278 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
     }
 }
 
+/// Telemetry for fence-safe unpinned LRU texture eviction:
+/// `[evicted_textures, evicted_bytes, in_flight_skipped]`.
+#[cfg(windows)]
+pub(crate) static LRU_EVICT_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn lru_evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_LRU_EVICT").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvictPolicy {
+    pub(crate) min_idle_ms: u64,
+    pub(crate) min_idle_frames: u64,
+    pub(crate) max_victims: usize,
+}
+
+#[cfg(windows)]
+impl Default for EvictPolicy {
+    fn default() -> Self {
+        Self {
+            min_idle_ms: 1_000,
+            min_idle_frames: 2,
+            max_victims: 256,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EvictOutcome {
+    pub(crate) evicted_count: u64,
+    pub(crate) evicted_bytes: u64,
+    pub(crate) skipped_in_flight: u64,
+}
+
+/// Fast check for `Host::submit` to decide whether [`evict_if_pressured`]
+/// should run before `descriptor::make_waiting()`.
+#[cfg(windows)]
+pub(crate) fn needs_submit_maintenance() -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    lru_evict_enabled()
+        && (PENDING_WANT_BYTES.load(Acquire) > 0
+            || crate::host::host().is_some_and(|h| !room_raw(h.video_memory())))
+}
+
+/// Serviced from `Host::submit` under `Host::submitted` when no flights are
+/// in the air (`!behind`), before `descriptor::make_waiting()`. Evicts only
+/// unpinned (`refs == 1`) fence-completed title-filled textures; never mutates
+/// published descriptor heap slots.
+#[cfg(windows)]
+pub(crate) fn evict_if_pressured() {
+    let want = PENDING_WANT_BYTES.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if !lru_evict_enabled() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    if !room_raw(host.video_memory()) || want > 0 {
+        let policy = EvictPolicy {
+            #[cfg(test)]
+            min_idle_ms: match TEST_EVICT_MIN_IDLE_MS.load(std::sync::atomic::Ordering::Acquire) {
+                u64::MAX => EvictPolicy::default().min_idle_ms,
+                ms => ms,
+            },
+            ..EvictPolicy::default()
+        };
+        let _ = evict_lru_textures_with(want.max(64 << 20), host.completed_fence(), policy);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn evict_lru_textures(target_bytes: u64) -> EvictOutcome {
+    if !lru_evict_enabled() {
+        return EvictOutcome::default();
+    }
+    let Some(host) = crate::host::host() else {
+        return EvictOutcome::default();
+    };
+    evict_lru_textures_with(target_bytes, host.completed_fence(), EvictPolicy::default())
+}
+
+/// Fence-safe 2-pass LRU eviction of unpinned title-filled host textures
+/// (`fills` and `!texture::host_wrote`). Never evicts a texture whose
+/// `last_fence_value > completed_fence`, whose `Arc::strong_count > 1`, or
+/// whose COM reference count exceeds `1`, never mutates published descriptor
+/// slots, and never releases COM objects inside any lock.
+#[cfg(windows)]
+pub(crate) fn evict_lru_textures_with(
+    target_bytes: u64,
+    completed_fence: u64,
+    policy: EvictPolicy,
+) -> EvictOutcome {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    use windows::core::Interface;
+
+    struct Candidate {
+        at: usize,
+        raw: usize,
+        last_frame: u64,
+        used_moment: u64,
+        bytes: u64,
+    }
+
+    if target_bytes == 0 || policy.max_victims == 0 {
+        return EvictOutcome::default();
+    }
+    let now_frame = crate::frame::current();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut skipped_in_flight = 0u64;
+
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves `TEXTURES` before it is freed, under `all`.
+            let r = unsafe { &*(at as *const Resource) };
+            if !fills(&r.desc) || crate::texture::host_wrote(at) {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((host, _)) = made.as_ref() else {
+                continue;
+            };
+            let bytes = match &host.tiled {
+                Some(tiled) => tiled.given_bytes(),
+                None => host.bytes,
+            };
+            if bytes == 0 {
+                continue;
+            }
+            if std::sync::Arc::strong_count(host) > 1
+                || host.last_fence_value.load(Acquire) > completed_fence
+            {
+                skipped_in_flight += 1;
+                continue;
+            }
+            let used = r.host.used.load(Relaxed);
+            let last_frame = host.last_used_frame.load(Relaxed);
+            if now_frame.saturating_sub(last_frame) < policy.min_idle_frames
+                || (policy.min_idle_ms > 0
+                    && !crate::host::long_ago(used, policy.min_idle_ms, policy.min_idle_frames))
+            {
+                continue;
+            }
+            if crate::host::references(&host.texture) == 1 {
+                candidates.push(Candidate {
+                    at,
+                    raw: host.texture.as_raw() as usize,
+                    last_frame,
+                    used_moment: used,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    if skipped_in_flight > 0 {
+        LRU_EVICT_STATS[2].fetch_add(skipped_in_flight, Relaxed);
+    }
+    if candidates.is_empty() {
+        return EvictOutcome {
+            skipped_in_flight,
+            ..EvictOutcome::default()
+        };
+    }
+
+    candidates.sort_unstable_by(|a, b| {
+        a.last_frame
+            .cmp(&b.last_frame)
+            .then_with(|| (a.used_moment & 0xffff_ffff).cmp(&(b.used_moment & 0xffff_ffff)))
+            .then_with(|| b.bytes.cmp(&a.bytes))
+    });
+
+    let mut selected: Vec<Candidate> = Vec::new();
+    let mut planned = 0u64;
+    for c in candidates {
+        if selected.len() >= policy.max_victims || planned >= target_bytes {
+            break;
+        }
+        planned = planned.saturating_add(c.bytes);
+        selected.push(c);
+    }
+
+    let mut to_retire: Vec<Made> = Vec::new();
+    let mut staged_to_drop: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+    let mut evicted_count = 0u64;
+    let mut evicted_bytes = 0u64;
+    let mut first_victim = None;
+
+    {
+        let all = textures();
+        let now_frame = crate::frame::current();
+        for c in selected {
+            if evicted_bytes >= target_bytes {
+                break;
+            }
+            if !all.contains(&c.at) {
+                continue;
+            }
+            // SAFETY: `c.at` is verified live in `TEXTURES` under `all`.
+            let r = unsafe { &*(c.at as *const Resource) };
+            if !fills(&r.desc) || crate::texture::host_wrote(c.at) {
+                continue;
+            }
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let ok = made.as_ref().is_some_and(|(host, _)| {
+                let used = r.host.used.load(Relaxed);
+                let last_frame = host.last_used_frame.load(Relaxed);
+                let idle_ok = now_frame.saturating_sub(last_frame) >= policy.min_idle_frames
+                    && (policy.min_idle_ms == 0
+                        || crate::host::long_ago(used, policy.min_idle_ms, policy.min_idle_frames));
+                idle_ok
+                    && !crate::texture::host_wrote(c.at)
+                    && host.texture.as_raw() as usize == c.raw
+                    && host.last_fence_value.load(Acquire) <= completed_fence
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if ok && let Some(taken) = made.take() {
+                if let Some(staged) = crate::texture::take_staged(c.at as This) {
+                    staged_to_drop.push(staged);
+                }
+                r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.gone.store(true, Relaxed);
+                let reclaimed = match &taken.0.tiled {
+                    Some(tiled) => tiled.given_bytes(),
+                    None => taken.0.bytes,
+                };
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(taken.0.bytes, Relaxed);
+                evicted_count += 1;
+                evicted_bytes += reclaimed;
+                if first_victim.is_none() {
+                    first_victim = Some(c.at);
+                }
+                to_retire.push(taken);
+            }
+        }
+    }
+
+    drop(staged_to_drop);
+    for (host, twin) in to_retire {
+        host.uncount();
+        crate::host::retire(host);
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
+        }
+    }
+
+    if evicted_count > 0 {
+        LRU_EVICT_STATS[0].fetch_add(evicted_count, Relaxed);
+        LRU_EVICT_STATS[1].fetch_add(evicted_bytes, Relaxed);
+        crate::host::trail(|| {
+            format!(
+                "lru evict: {evicted_count} fence-completed unpinned textures evicted ({} KiB, {skipped_in_flight} in-flight skipped); first: {:#x}",
+                evicted_bytes >> 10,
+                first_victim.unwrap_or(0)
+            )
+        });
+    }
+
+    EvictOutcome {
+        evicted_count,
+        evicted_bytes,
+        skipped_in_flight,
+    }
+}
+
 #[cfg(windows)]
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
@@ -2349,7 +2738,10 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
+            last_used_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            last_fence_value: std::sync::atomic::AtomicU64::new(0),
             filled: false,
+            counted: std::sync::atomic::AtomicBool::new(true),
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
@@ -2376,7 +2768,10 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
+            last_used_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            last_fence_value: std::sync::atomic::AtomicU64::new(0),
             filled: false,
+            counted: std::sync::atomic::AtomicBool::new(true),
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
@@ -2388,18 +2783,37 @@ impl HostTexture {
             flags,
         }
     }
-}
 
-#[cfg(windows)]
-impl Drop for HostTexture {
-    fn drop(&mut self) {
+    fn uncount(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        if !self.counted.swap(false, Relaxed) {
+            return;
+        }
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
         }
+    }
+
+    pub(crate) fn note_used(&self, frame: u64) {
+        self.last_used_frame
+            .fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_submitted(&self, frame: u64, fence: u64) {
+        self.last_used_frame
+            .fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+        self.last_fence_value
+            .fetch_max(fence, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HostTexture {
+    fn drop(&mut self) {
+        self.uncount();
     }
 }
 
@@ -3150,6 +3564,21 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
     Some(out)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn release_test_placed_texture(address: u64, desc: [u32; 14]) {
+    type Release = extern "system" fn(This) -> u32;
+    let mut key = desc;
+    key[1] = 0;
+    key[13] = 0;
+    let resource = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(address, key));
+    if let Some(resource) = resource {
+        crate::object::slot::<Release>(resource as This, 0x10)(resource as This);
+    }
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -4657,5 +5086,906 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    static VRAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    struct TestKnobsGuard;
+
+    #[cfg(windows)]
+    impl Drop for TestKnobsGuard {
+        fn drop(&mut self) {
+            TEST_BUDGET_BYTES.store(0, std::sync::atomic::Ordering::Release);
+            TEST_EVICT_MIN_IDLE_MS.store(u64::MAX, std::sync::atomic::Ordering::Release);
+            PENDING_WANT_BYTES.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(windows)]
+    fn is_resident_for_test(this: This) -> bool {
+        resource(this)
+            .host
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    #[cfg(windows)]
+    fn host_references_for_test(this: This) -> Option<u32> {
+        resource(this)
+            .host
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(host, _)| crate::host::references(&host.texture))
+    }
+
+    #[cfg(windows)]
+    fn drain_unpinned_for_test(host: &crate::host::Host) {
+        crate::host::flush_retired_for_test();
+        let _ = evict_lru_textures_with(
+            u64::MAX >> 2,
+            host.completed_fence(),
+            EvictPolicy {
+                min_idle_ms: 0,
+                min_idle_frames: 0,
+                max_victims: 4096,
+            },
+        );
+        crate::host::flush_retired_for_test();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_flight_fenced_textures_are_never_evicted_early() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+        let _serial = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _knobs = TestKnobsGuard;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        drain_unpinned_for_test(host);
+        crate::frame::advance_for_test(2);
+        let null = std::ptr::null();
+        let desc = texture(256, 256, 28, 1);
+        let (mut tex_settled, mut tex_inflight) = (null, null);
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut tex_settled
+            ),
+            S_OK
+        );
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut tex_inflight
+            ),
+            S_OK
+        );
+
+        let wait_event = unsafe { CreateEventW(None, false, false, None).expect("wait event") };
+        let wait_host_fence = |value: u64| unsafe {
+            if host.completed_fence() < value {
+                host.fence()
+                    .SetEventOnCompletion(value, wait_event)
+                    .expect("SetEventOnCompletion");
+                WaitForSingleObject(wait_event, INFINITE);
+            }
+        };
+
+        let host_a = host_resource(tex_settled).expect("host texture A");
+        let list_a = host.new_list().expect("list A");
+        crate::texture::upload(&list_a, tex_settled, host_a);
+        crate::list::ensure_state(&list_a, tex_settled, 0x80);
+        list_a.close();
+        let fence_a = host.submit_fenced_for_test(&list_a, true);
+        wait_host_fence(fence_a);
+        drop(list_a);
+
+        let hold_fence: ID3D12Fence = unsafe {
+            host.device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("hold fence")
+        };
+        let host_b = host_resource(tex_inflight).expect("host texture B");
+        let tex_bytes = host_copy(tex_inflight).unwrap().bytes;
+        let list_b = host.new_list().expect("list B");
+        crate::texture::upload(&list_b, tex_inflight, host_b);
+        crate::list::ensure_state(&list_b, tex_inflight, 0x80);
+        list_b.close();
+
+        unsafe {
+            host.queue()
+                .Wait(&hold_fence, 1)
+                .expect("queue wait on hold_fence");
+        }
+        let fence_b = host.submit_fenced_for_test(&list_b, true);
+
+        let base_frame = crate::frame::current();
+        {
+            let copy_b = host_copy(tex_inflight).unwrap();
+            let copy_a = host_copy(tex_settled).unwrap();
+            copy_b
+                .last_used_frame
+                .store(base_frame, std::sync::atomic::Ordering::Relaxed);
+            copy_a
+                .last_used_frame
+                .store(base_frame + 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::frame::advance_for_test(6);
+        assert!(
+            host.completed_fence() < fence_b,
+            "GPU queue must still be waiting on hold_fence"
+        );
+
+        let policy = EvictPolicy {
+            min_idle_ms: 0,
+            min_idle_frames: 4,
+            max_victims: 8,
+        };
+        let outcome = evict_lru_textures_with(tex_bytes, host.completed_fence(), policy);
+        assert!(
+            outcome.skipped_in_flight >= 1,
+            "in-flight fenced texture must be counted as skipped"
+        );
+        assert!(
+            is_resident_for_test(tex_inflight),
+            "in-flight fenced texture B must never be evicted before its fence completes"
+        );
+        assert!(
+            !is_resident_for_test(tex_settled),
+            "fence-completed texture A must be evicted instead"
+        );
+
+        unsafe {
+            hold_fence.Signal(1).expect("signal hold_fence");
+        }
+        wait_host_fence(fence_b);
+        drop(list_b);
+
+        let outcome_after = evict_lru_textures_with(tex_bytes, host.completed_fence(), policy);
+        assert_eq!(outcome_after.evicted_count, 1);
+        assert!(
+            !is_resident_for_test(tex_inflight),
+            "once fence_b completes, texture B is cleanly evicted"
+        );
+
+        unsafe {
+            let _ = CloseHandle(wait_event);
+        }
+        assert_eq!(slot::<Release>(tex_settled, 0x10)(tex_settled), 0);
+        assert_eq!(slot::<Release>(tex_inflight, 0x10)(tex_inflight), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fence_completed_lru_textures_evict_under_budget_cap_and_reupload_on_reuse() {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_SUBRESOURCE_FOOTPRINT,
+            D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+            D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+        let _serial = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _knobs = TestKnobsGuard;
+        TEST_EVICT_MIN_IDLE_MS.store(0, Ordering::Release);
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        drain_unpinned_for_test(host);
+        crate::frame::advance_for_test(2);
+        let null = std::ptr::null();
+        let desc = texture(128, 128, 28, 1);
+        let tex_footprint = footprint(&desc).unwrap().size as usize;
+
+        let make_filled = |fill_byte: u8| -> This {
+            let mut out = null;
+            assert_eq!(
+                create_committed(
+                    null,
+                    &PROPERTIES,
+                    0,
+                    &desc,
+                    0,
+                    null.cast(),
+                    &RESOURCE_IIDS[0],
+                    &mut out
+                ),
+                S_OK
+            );
+            // SAFETY: private committed title backing of `tex_footprint` bytes.
+            unsafe {
+                std::ptr::write_bytes(resource(out).data(), fill_byte, tex_footprint);
+            }
+            out
+        };
+
+        let upload_and_wait = |tex: This| {
+            let host_tex = host_resource(tex).expect("host texture");
+            let list = host.new_list().expect("upload list");
+            crate::texture::upload(&list, tex, host_tex);
+            crate::list::ensure_state(
+                &list,
+                tex,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+            );
+            list.close();
+            host.execute(&[&list]);
+        };
+
+        let heap_desc = crate::descriptor::HeapDesc {
+            kind: 0,
+            count: 32,
+            flags: 1,
+            nodes: 0,
+        };
+        let mut srv_heap = null;
+        assert_eq!(
+            crate::descriptor::create_heap(null, &heap_desc, &PAGEABLE_IIDS[0], &mut srv_heap),
+            S_OK
+        );
+        let _ = crate::descriptor::heap(srv_heap).host();
+        let cpu_start = crate::descriptor::heap(srv_heap).start;
+
+        // Pinned in a shader-visible HostHeap (`refs >= 2`): must never be evicted.
+        let tex_pinned = make_filled(0x31);
+        upload_and_wait(tex_pinned);
+        crate::descriptor::create_srv(null, tex_pinned, std::ptr::null(), cpu_start);
+        assert!(host_references_for_test(tex_pinned).is_some_and(|refs| refs >= 2));
+
+        // Unpinned fence-completed textures (`refs == 1`).
+        crate::frame::advance_for_test(1);
+        let tex_old = make_filled(0x44);
+        upload_and_wait(tex_old);
+        let old_bytes = host_copy(tex_old).unwrap().bytes;
+        assert_eq!(host_references_for_test(tex_old), Some(1));
+
+        crate::frame::advance_for_test(5);
+        let tex_recent = make_filled(0x77);
+        upload_and_wait(tex_recent);
+        assert_eq!(host_references_for_test(tex_recent), Some(1));
+        crate::frame::advance_for_test(5);
+
+        let current_filled = KINDS[1].load(Ordering::Relaxed);
+        let tight_cap = current_filled.saturating_sub(old_bytes / 2).max(1);
+        TEST_BUDGET_BYTES.store(tight_cap, Ordering::Release);
+        assert!(!room_raw(None), "budget cap must initially report full");
+
+        let outcome = evict_lru_textures_with(
+            old_bytes,
+            host.completed_fence(),
+            EvictPolicy {
+                min_idle_ms: 0,
+                min_idle_frames: 4,
+                max_victims: 4,
+            },
+        );
+        assert_eq!(outcome.evicted_count, 1, "oldest unpinned texture must evict");
+        assert!(!is_resident_for_test(tex_old), "LRU victim tex_old must be evicted");
+        assert!(
+            !crate::texture::is_staged(tex_old),
+            "evicted texture staging state must be cleared so reuse re-uploads"
+        );
+        assert!(is_resident_for_test(tex_recent), "newer unpinned tex_recent must stay");
+        assert!(
+            is_resident_for_test(tex_pinned)
+                && host_references_for_test(tex_pinned).is_some_and(|refs| refs >= 2),
+            "descriptor-pinned texture must never be evicted"
+        );
+        assert!(room_raw(None), "evicting tex_old must synchronously reopen VRAM budget room");
+
+        // Tighter pressure via `evict_if_pressured()` evicts `tex_recent` while keeping `tex_pinned`.
+        let filled_after = KINDS[1].load(Ordering::Relaxed);
+        TEST_BUDGET_BYTES.store(
+            filled_after.saturating_sub(old_bytes * 2).max(1),
+            Ordering::Release,
+        );
+        evict_if_pressured();
+        assert!(!is_resident_for_test(tex_recent));
+        assert!(
+            is_resident_for_test(tex_pinned)
+                && host_references_for_test(tex_pinned).is_some_and(|refs| refs >= 2),
+            "evict_if_pressured() must preserve descriptor-pinned textures"
+        );
+
+        // Reuse `tex_old` after eviction: updated title bytes must transparently re-upload.
+        TEST_BUDGET_BYTES.store(0, Ordering::Release);
+        unsafe {
+            std::ptr::write_bytes(resource(tex_old).data(), 0x9b, tex_footprint);
+        }
+        let recreated = host_resource(tex_old).expect("re-created host texture for tex_old");
+        let readback = host.read_back_buffer(128 * 512).expect("readback buffer");
+        let list = host.new_list().expect("reupload + readback list");
+        crate::texture::upload(&list, tex_old, recreated);
+        crate::list::ensure_state(&list, tex_old, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&readback) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(28),
+                        Width: 128,
+                        Height: 128,
+                        Depth: 1,
+                        RowPitch: 512,
+                    },
+                },
+            },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(recreated) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        unsafe {
+            list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        }
+        list.close();
+        host.execute(&[&list]);
+        drop(list);
+
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 512 }), Some(&mut mapped))
+                .expect("map readback");
+            let row0 = std::slice::from_raw_parts(mapped.cast::<u8>(), 512);
+            assert!(
+                row0.iter().all(|&b| b == 0x9b),
+                "re-used evicted texture must detile and upload updated title bytes (0x9b)"
+            );
+            readback.Unmap(0, None);
+        }
+
+        assert_eq!(slot::<Release>(tex_recent, 0x10)(tex_recent), 0);
+        assert_eq!(slot::<Release>(tex_old, 0x10)(tex_old), 0);
+        assert_eq!(slot::<Release>(tex_pinned, 0x10)(tex_pinned), 0);
+        assert_eq!(slot::<Release>(srv_heap, 0x10)(srv_heap), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn published_descriptor_stays_valid_and_samples_intact_texels_while_successor_is_pending_under_pressure() {
+        use std::sync::atomic::Ordering::{Relaxed, Release as AtomicRelease};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_RANGE, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_SHADER_BYTECODE, ID3D12PipelineState, ID3D12RootSignature,
+        };
+        use windows::core::s;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let _serial = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _knobs = TestKnobsGuard;
+        TEST_EVICT_MIN_IDLE_MS.store(0, AtomicRelease);
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        drain_unpinned_for_test(host);
+        crate::frame::advance_for_test(2);
+
+        let null = std::ptr::null();
+        let heap_desc = crate::descriptor::HeapDesc {
+            kind: 0,
+            count: 32,
+            flags: 1,
+            nodes: 0,
+        };
+        let mut srv_heap = null;
+        assert_eq!(
+            crate::descriptor::create_heap(null, &heap_desc, &PAGEABLE_IIDS[0], &mut srv_heap),
+            S_OK
+        );
+        let host_heap = crate::descriptor::heap(srv_heap)
+            .host()
+            .expect("host SRV heap");
+        let cpu_start = crate::descriptor::heap(srv_heap).start;
+
+        // Allocate three disjoint 64x64 RGBA8 4-mip placed texture regions filled with
+        // distinct non-zero, non-neutral 32-bit texels (32bpp title tiling preserves
+        // each 4-byte pixel verbatim across every mip level).
+        let placed_res = [3u32, 0, 0, 0, 64, 0, 64, (4 << 16) | 1, 28, 1, 0, 0, 0, 0];
+        let placed_len = placed_bytes(&placed_res).unwrap() as usize;
+        let stride = (placed_len + 0xfff) & !0xfff;
+        let placed_mem = unsafe {
+            VirtualAlloc(std::ptr::null(), stride * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!placed_mem.is_null());
+        let fill_rgba = |offset: usize, pixel: [u8; 4]| {
+            // SAFETY: within `placed_mem[..stride * 3]`, 4-byte aligned.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(placed_mem.cast::<u8>().add(offset), stride)
+            };
+            for chunk in slice.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&pixel);
+            }
+        };
+        const PIXEL_A: [u8; 4] = [0x22, 0x66, 0xaa, 0xff];
+        const PIXEL_B: [u8; 4] = [0x55, 0xcc, 0x33, 0xff];
+        const PIXEL_WAIT: [u8; 4] = [0x11, 0x22, 0x33, 0xff];
+        fill_rgba(0, PIXEL_A);
+        fill_rgba(stride, PIXEL_B);
+        fill_rgba(stride * 2, PIXEL_WAIT);
+
+        let addr_a = placed_mem as u64;
+        let addr_b = addr_a + stride as u64;
+        let addr_wait = addr_a + (stride * 2) as u64;
+        let make_srv_desc = |addr: u64, most_detailed: u32, mips: u32| -> [u32; 16] {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[2], d[4], d[5], d[10], d[11]) = (
+                28,
+                4,
+                5768,
+                most_detailed,
+                mips,
+                addr as u32,
+                (addr >> 32) as u32,
+            );
+            d
+        };
+        let desc_a_low = make_srv_desc(addr_a, 2, 2);
+        let desc_a_high = make_srv_desc(addr_a, 0, 4);
+        let desc_b = make_srv_desc(addr_b, 0, 4);
+        let desc_wait = make_srv_desc(addr_wait, 0, 4);
+
+        let all_srv = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            .0 as u32;
+
+        // 1. Publish coarse view in slot 0 and full view in slot 1, then upload both.
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc_a_low, cpu_start);
+        assert!(host_heap.mirror(0, cpu_start, true).is_some());
+        let tex_a = texture_at(addr_a, &placed_res).expect("placed tex_a");
+
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc_b, cpu_start + 32);
+        assert!(host_heap.mirror(1, cpu_start + 32, true).is_some());
+        let tex_b = texture_at(addr_b, &placed_res).expect("placed tex_b");
+
+        {
+            let list = host.new_list().expect("upload published views");
+            crate::texture::upload_from(&list, tex_a, 2);
+            crate::list::ensure_state(&list, tex_a, all_srv);
+            crate::texture::upload_from(&list, tex_b, 0);
+            crate::list::ensure_state(&list, tex_b, all_srv);
+            list.close();
+            host.execute(&[&list]);
+        }
+        assert!(host_heap.made(0) && host_heap.made(1));
+        assert!(host_references_for_test(tex_a).is_some_and(|r| r >= 2));
+        assert!(host_references_for_test(tex_b).is_some_and(|r| r >= 2));
+
+        // Also allocate an unpinned (`refs == 1`) texture so pressure eviction proves it runs.
+        let unpinned_desc = texture(128, 128, 28, 1);
+        let unpinned_len = footprint(&unpinned_desc).unwrap().size as usize;
+        let mut tex_unpinned = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &unpinned_desc,
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut tex_unpinned
+            ),
+            S_OK
+        );
+        unsafe {
+            std::ptr::write_bytes(resource(tex_unpinned).data(), 0x77, unpinned_len);
+        }
+        {
+            let h = host_resource(tex_unpinned).expect("unpinned host texture");
+            let list = host.new_list().expect("upload unpinned");
+            crate::texture::upload(&list, tex_unpinned, h);
+            crate::list::ensure_state(&list, tex_unpinned, all_srv);
+            list.close();
+            host.execute(&[&list]);
+        }
+        let unpinned_bytes = host_copy(tex_unpinned).unwrap().bytes;
+        assert_eq!(host_references_for_test(tex_unpinned), Some(1));
+
+        // 2. Write pending successors to both slots while `!for_draw`:
+        //    - slot 0: sharper `Kin::Same` view (mips 0..4 over `addr_a`)
+        //    - slot 1: `Kin::Moved` successor view (`addr_wait`) written while room is true
+        TEST_BUDGET_BYTES.store(u64::MAX >> 2, AtomicRelease);
+        assert!(room_raw(host.video_memory()));
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc_a_high, cpu_start);
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc_wait, cpu_start + 32);
+        assert!(
+            host_heap.made(0) && host_heap.made(1),
+            "published slots must stay live while sharper/successor views wait for upload"
+        );
+
+        // 3. Apply VRAM pressure (`!room_raw` + `PENDING_WANT_BYTES > 0`) and run eviction.
+        crate::frame::advance_for_test(6);
+        let filled = KINDS[1].load(Relaxed);
+        TEST_BUDGET_BYTES.store(filled.saturating_sub(unpinned_bytes * 2).max(1), AtomicRelease);
+        assert!(!room_raw(host.video_memory()));
+        PENDING_WANT_BYTES.store(16 << 20, AtomicRelease);
+
+        evict_if_pressured();
+        let _ = evict_lru_textures(64 << 20);
+
+        assert!(
+            !is_resident_for_test(tex_unpinned),
+            "unpinned texture must evict under VRAM pressure"
+        );
+        assert!(
+            host_heap.made(0) && host_heap.made(1),
+            "published descriptors must never be nulled while successors remain pending"
+        );
+        assert!(
+            is_resident_for_test(tex_a) && is_resident_for_test(tex_b),
+            "published textures pinned by live descriptors must remain resident"
+        );
+        assert!(host_references_for_test(tex_a).is_some_and(|r| r >= 2));
+        assert!(host_references_for_test(tex_b).is_some_and(|r| r >= 2));
+
+        // 4. Next GPU submission: bind `host_heap.heap` and sample both published slots
+        //    directly on the GPU, verifying intact RGBA texels (never null/zero).
+        const SAMPLE_CS: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants=1, b0)"
+Texture2D<float4> src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+cbuffer Out : register(b0) { uint out_idx; };
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void sample_slot() {
+    float4 c = src.Load(int3(0, 0, 0));
+    uint r = (uint)(c.r * 255.0 + 0.5);
+    uint g = (uint)(c.g * 255.0 + 0.5);
+    uint b = (uint)(c.b * 255.0 + 0.5);
+    uint a = (uint)(c.a * 255.0 + 0.5);
+    dst.Store(out_idx * 4u, r | (g << 8) | (b << 16) | (a << 24));
+}
+"#;
+        let cs = crate::host::compile(SAMPLE_CS, s!("sample_slot"), s!("cs_5_1"))
+            .expect("compile sample_slot compute shader");
+        let (sig, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let sig: ID3D12RootSignature = host.device.CreateRootSignature(0, &cs[..]).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&sig),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs.as_ptr().cast(),
+                    BytecodeLength: cs.len(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).unwrap();
+            (sig, pso)
+        };
+        let out_uav = host.uav_buffer(8).expect("sample output UAV");
+        let readback = host.read_back_buffer(8).expect("sample readback buffer");
+        let sample_list = host.new_list().expect("sample submission list");
+        unsafe {
+            let l = &sample_list.list;
+            l.ResourceBarrier(&[crate::host::transition(
+                &out_uav,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            l.SetComputeRootSignature(&sig);
+            l.SetPipelineState(&pso);
+            l.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]);
+            l.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+            l.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(0));
+            l.SetComputeRoot32BitConstant(2, 0, 0);
+            l.Dispatch(1, 1, 1);
+            l.SetComputeRootDescriptorTable(0, host_heap.gpu_handle(1));
+            l.SetComputeRoot32BitConstant(2, 1, 0);
+            l.Dispatch(1, 1, 1);
+            l.ResourceBarrier(&[crate::host::transition(
+                &out_uav,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            l.CopyBufferRegion(&readback, 0, &out_uav, 0, 8);
+        }
+        sample_list.close();
+        host.execute(&[&sample_list]);
+        drop(sample_list);
+
+        let mut mapped = std::ptr::null_mut();
+        let sampled = unsafe {
+            readback
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 8 }), Some(&mut mapped))
+                .expect("map sample readback");
+            let words = std::slice::from_raw_parts(mapped.cast::<u32>(), 2).to_vec();
+            readback.Unmap(0, None);
+            words
+        };
+        assert_eq!(
+            sampled[0],
+            u32::from_le_bytes(PIXEL_A),
+            "published slot 0 must still sample intact texels while sharper successor waits"
+        );
+        assert_eq!(
+            sampled[1],
+            u32::from_le_bytes(PIXEL_B),
+            "published slot 1 must still sample intact texels while moved successor waits"
+        );
+
+        assert_eq!(slot::<Release>(srv_heap, 0x10)(srv_heap), 0);
+        assert_eq!(slot::<Release>(tex_unpinned, 0x10)(tex_unpinned), 0);
+        release_test_placed_texture(addr_a, placed_res);
+        release_test_placed_texture(addr_b, placed_res);
+        unsafe {
+            let _ = VirtualFree(placed_mem, 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_written_alias_destination_copy_is_never_evicted_and_preserves_texels() {
+        use std::sync::atomic::Ordering::{Relaxed, Release as AtomicRelease};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_SUBRESOURCE_FOOTPRINT,
+            D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+            D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let _serial = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _knobs = TestKnobsGuard;
+        TEST_EVICT_MIN_IDLE_MS.store(0, AtomicRelease);
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        drain_unpinned_for_test(host);
+        crate::frame::advance_for_test(2);
+
+        let null = std::ptr::null();
+        let placed_words = [3u32, 0, 0, 0, 64, 0, 64, (1 << 16) | 1, 28, 1, 0, 0, 0, 0];
+        let mem_len = ((placed_bytes(&placed_words).unwrap() as usize) + 0xfff) & !0xfff;
+        // Zero-initialized title memory: if the alias copy were evicted and rebuilt
+        // from title memory, its texels would be all zeros instead of GPU-copied data.
+        let shared_mem = unsafe {
+            VirtualAlloc(std::ptr::null(), mem_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!shared_mem.is_null());
+        let addr = shared_mem as u64;
+
+        // 1. Create a GPU-written source texture (`ALLOW_UNORDERED_ACCESS`, R32_UINT)
+        //    at `addr` (registers in `TARGETS_AT`), and fill its GPU copy without
+        //    touching title memory.
+        let mut src_desc = texture(64, 64, 42, 1);
+        src_desc.flags = 0x4; // ALLOW_UNORDERED_ACCESS
+        let mut source = null;
+        assert_eq!(
+            create_at_address(null, addr, &src_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source),
+            S_OK
+        );
+        let gpu_pattern: [u8; 4] = [0xcc, 0x99, 0x66, 0x33];
+        const ROW_PITCH: usize = 64 * 4;
+        const TOTAL_BYTES: usize = ROW_PITCH * 64;
+        {
+            let host_src = host_resource(source).expect("host source texture");
+            let (upload_buf, upload_ptr) = host.upload_buffer(TOTAL_BYTES as u64).expect("upload");
+            // SAFETY: mapped upload buffer of `TOTAL_BYTES` bytes.
+            let slice = unsafe { std::slice::from_raw_parts_mut(upload_ptr, TOTAL_BYTES) };
+            for px in slice.chunks_exact_mut(4) {
+                px.copy_from_slice(&gpu_pattern);
+            }
+            let prep = host.new_list().expect("seed source list");
+            crate::list::ensure_state(&prep, source, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(host_src) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&upload_buf) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT(42),
+                            Width: 64,
+                            Height: 64,
+                            Depth: 1,
+                            RowPitch: ROW_PITCH as u32,
+                        },
+                    },
+                },
+            };
+            unsafe {
+                prep.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            crate::list::ensure_state(&prep, source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32);
+            prep.close();
+            host.execute(&[&prep]);
+        }
+
+        // 2. Create placed alias destination (`flags == 0`, `fills == true`, RGBA8_UNORM)
+        //    at `addr` and perform the GPU-to-GPU alias copy (`texture::alias`).
+        let placed = texture_at(addr, &placed_words).expect("placed alias destination");
+        assert!(fills(&resource(placed).desc), "alias destination must be a title-filled desc");
+        assert_eq!(alias_of(placed), Some(source), "placed view must alias source");
+        assert!(
+            !crate::texture::host_wrote(placed as usize),
+            "alias destination is not marked host_wrote before GPU alias copy"
+        );
+        {
+            let alias_list = host.new_list().expect("alias copy list");
+            assert!(
+                crate::texture::alias(&alias_list, placed, source),
+                "GPU alias copy into placed destination must succeed"
+            );
+            crate::list::ensure_state(
+                &alias_list,
+                placed,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+            );
+            alias_list.close();
+            host.execute(&[&alias_list]);
+        }
+
+        // Also upload an unpinned title-filled control texture (`refs == 1`).
+        let ctrl_desc = texture(128, 128, 28, 1);
+        let ctrl_len = footprint(&ctrl_desc).unwrap().size as usize;
+        let mut tex_control = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &ctrl_desc,
+                0,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut tex_control
+            ),
+            S_OK
+        );
+        unsafe {
+            std::ptr::write_bytes(resource(tex_control).data(), 0x5a, ctrl_len);
+        }
+        {
+            let h = host_resource(tex_control).expect("control host texture");
+            let list = host.new_list().expect("upload control");
+            crate::texture::upload(&list, tex_control, h);
+            crate::list::ensure_state(
+                &list,
+                tex_control,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32,
+            );
+            list.close();
+            host.execute(&[&list]);
+        }
+
+        // 3. External refs to `placed` are now 1; verify it is protected from eviction.
+        assert_eq!(
+            host_references_for_test(placed),
+            Some(1),
+            "alias destination external refs must drop to refs == 1"
+        );
+        assert!(
+            crate::texture::host_wrote(placed as usize),
+            "GPU alias copy must mark destination non-evictable"
+        );
+        let placed_serial = host_copy(placed).unwrap().serial;
+
+        crate::frame::advance_for_test(10);
+        let filled = KINDS[1].load(Relaxed);
+        TEST_BUDGET_BYTES.store(filled.saturating_sub(ctrl_len as u64 * 2).max(1), AtomicRelease);
+        assert!(!room_raw(host.video_memory()));
+
+        evict_if_pressured();
+        let _ = evict_lru_textures_with(
+            u64::MAX >> 2,
+            host.completed_fence(),
+            EvictPolicy {
+                min_idle_ms: 0,
+                min_idle_frames: 0,
+                max_victims: 64,
+            },
+        );
+        let_go_idle();
+
+        assert!(
+            !is_resident_for_test(tex_control),
+            "unpinned title-filled control texture must evict under pressure"
+        );
+        assert!(
+            is_resident_for_test(placed),
+            "GPU-written alias destination copy must never be evicted"
+        );
+        assert_eq!(
+            host_copy(placed).unwrap().serial,
+            placed_serial,
+            "alias destination must retain the exact same GPU copy without re-creation"
+        );
+
+        // 4. Read back `placed` on the GPU and assert its GPU-copied texels remain intact.
+        let host_placed = host_resource(placed).expect("resident alias host texture");
+        let readback = host.read_back_buffer(TOTAL_BYTES as u64).expect("alias readback");
+        let rb_list = host.new_list().expect("alias readback list");
+        crate::list::ensure_state(&rb_list, placed, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&readback) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(28),
+                        Width: 64,
+                        Height: 64,
+                        Depth: 1,
+                        RowPitch: ROW_PITCH as u32,
+                    },
+                },
+            },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(host_placed) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        unsafe {
+            rb_list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        }
+        rb_list.close();
+        host.execute(&[&rb_list]);
+        drop(rb_list);
+
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: TOTAL_BYTES }), Some(&mut mapped))
+                .expect("map alias readback");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), TOTAL_BYTES);
+            assert!(
+                bytes.chunks_exact(4).all(|px| px == gpu_pattern),
+                "GPU-written alias destination texels must remain intact after pressure eviction"
+            );
+            readback.Unmap(0, None);
+        }
+
+        release_test_placed_texture(addr, placed_words);
+        assert_eq!(slot::<Release>(tex_control, 0x10)(tex_control), 0);
+        assert_eq!(slot::<Release>(source, 0x10)(source), 0);
+        unsafe {
+            let _ = VirtualFree(shared_mem, 0, MEM_RELEASE);
+        }
     }
 }
