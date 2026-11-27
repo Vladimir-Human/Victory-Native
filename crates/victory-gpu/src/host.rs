@@ -9422,6 +9422,12 @@ impl Meter {
                          hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                     );
                 }
+                let [noted, read_again, other] = [0, 1, 2].map(|i| crate::texture::SWEEP_SEEN[i].load(Ordering::Relaxed));
+                if noted > 0 {
+                    tracing::info!(
+                        "host copies the sweep let go, since the start: {noted} with their last upload noted, {read_again} made again                          and read, {other} of them showing other bytes than before they went"
+                    );
+                }
                 let [through, left, filled, short] =
                     [0, 1, 2, 3].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if through + left + filled > 0.0 {

@@ -138,6 +138,42 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
+/// Measurement of the texture sweep (`crate::resource::let_go_idle`,
+/// 2026-11-27, porcelain skin under study): what the card showed of a host
+/// copy let go (the digest of its last upload), by its title memory and
+/// size, with the frame it went. The first upload of the copy made again is
+/// compared with it ([`Staging::check_let_go`]).
+static SWEPT_SHOWN: Mutex<Option<HashMap<(usize, usize), (Digest, u64)>>> = Mutex::new(None);
+static LET_GO_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the start: host copies let go by the sweep whose last upload was
+/// noted, copies made again and read since, and of them those that read
+/// other bytes than the card showed before they went.
+pub(crate) static SWEEP_SEEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The sweep lets `resource`'s host copy go: notes what its last upload
+/// held. Call before [`unstage`].
+pub(crate) fn note_let_go(resource: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let staging = {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref().and_then(|m| m.get(&(resource as usize)).cloned())
+    };
+    let Some(staging) = staging else {
+        return;
+    };
+    let Some(hash) = staging.last.lock().unwrap_or_else(|e| e.into_inner()).hash else {
+        return;
+    };
+    SWEEP_SEEN[0].fetch_add(1, Relaxed);
+    SWEPT_SHOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(staging.memory(), (hash, crate::frame::current()));
+    LET_GO_ANY.store(true, Relaxed);
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -1226,9 +1262,44 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
+        if LET_GO_ANY.load(Relaxed) {
+            self.check_let_go();
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// Measurement ([`note_let_go`]): the first read of a texture whose host
+    /// copy the sweep let go, against what the card showed before.
+    fn check_let_go(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(now) = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash else {
+            return;
+        };
+        let before = {
+            let mut map = SWEPT_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            map.as_mut().and_then(|m| m.remove(&self.memory()))
+        };
+        let Some((before, went)) = before else {
+            return;
+        };
+        SWEEP_SEEN[1].fetch_add(1, Relaxed);
+        if now != before {
+            let n = SWEEP_SEEN[2].fetch_add(1, Relaxed);
+            if n < 400 {
+                let size = self.footprints.first().map(|f| (f.Footprint.Width, f.Footprint.Height, f.Footprint.Format.0));
+                tracing::warn!(
+                    address = format_args!("{:#x}", self.memory as usize),
+                    bytes = self.read,
+                    first = self.first,
+                    level0 = self.level0,
+                    ?size,
+                    frames_since = crate::frame::current().saturating_sub(went),
+                    "a host copy the sweep let go, made again from title memory, shows other bytes than it did before it went"
+                );
+            }
+        }
     }
 
     /// Returns the bytes of title memory read.
