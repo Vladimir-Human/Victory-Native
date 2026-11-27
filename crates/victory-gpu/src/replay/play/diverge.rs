@@ -1229,7 +1229,7 @@ impl Player {
             }
         }
         say(format!("heap {heap}, root constants {c:x?}"));
-        let slot = (c[8].wrapping_add(2752) >> 5).min(2_097_151);
+        let slot = (c[8].wrapping_add(2752) >> 5).min(2_097_151) | 2_097_152;
         let offset = u64::from(c[14]);
         let s = self.slot_at(heap, slot, submit);
         say(format!("material slot {slot} from +{offset}: {}", self.slot_text(&s)));
