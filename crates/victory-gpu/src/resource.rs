@@ -1663,6 +1663,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.base = base;
+        // Named by the title texture's address and the first level held, so
+        // that two captures of one moment can be set texture by texture
+        // (`victory replay --hashes`; porcelain skin under study).
+        crate::host::name(&host.texture, || {
+            let d = &r.desc;
+            format!(
+                "title texture {:#x} {}x{} f{} mips {} from level {base}{}",
+                r.data() as usize,
+                d.width,
+                d.height,
+                d.format,
+                d.mip_levels,
+                if r.host.gone.load(Relaxed) { " (made again)" } else { "" }
+            )
+        });
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
