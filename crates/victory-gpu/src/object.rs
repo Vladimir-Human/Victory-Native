@@ -432,7 +432,13 @@ mod tests {
         assert!(try_add_ref(this), "one reference was live");
         assert_eq!(release(this), 1);
         assert_eq!(release(this), 0);
-        assert!(!try_add_ref(this), "the last reference is gone");
+
+        // Simulate an object mid-Drop (refcount reached 0 while still valid
+        // under the table lock) without dereferencing freed memory.
+        static TABLE: Table<7> = Table(d3d12_object(missing_table::<DEVICE, 7>()));
+        let dying = Object::new(&TABLE);
+        assert_eq!(dying.refs.fetch_sub(1, Ordering::Relaxed), 1);
+        assert!(!try_add_ref(&raw const dying), "the last reference is gone");
     }
 
     #[test]
