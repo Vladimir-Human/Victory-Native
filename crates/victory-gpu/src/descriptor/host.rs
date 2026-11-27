@@ -1776,7 +1776,6 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
 /// views in the retail game) plus [`DYNAMIC`] fits with room to spare, and
 /// the last slot is the null slot every view index at or past it reads.
-#[allow(dead_code)]
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
 /// Where the raw twins of the title's slots start in a heap that has them
@@ -1836,7 +1835,7 @@ pub(crate) fn probe_view_limit() {
         let views = if twins {
             RAW_TWINS
         } else {
-            const FITS: [u32; 6] = [1_835_008, 1_703_936, 1_572_864, 1_310_720, 1_048_576, PORTABLE_VIEWS];
+            const FITS: [u32; 7] = [UNCAPPED_VIEWS, 1_835_008, 1_703_936, 1_572_864, 1_310_720, 1_048_576, PORTABLE_VIEWS];
             FITS.into_iter().find(|&count| fits(count)).unwrap_or(PORTABLE_VIEWS)
         };
         tracing::info!(
@@ -1883,7 +1882,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     });
     // The pool comes out of the room past the title's own slots. A host
     // heap capped at PORTABLE_VIEWS has none, and the pool then has to come
-    // out of the title's own: the title keeps its 737,856 directly backed
+    // out of the title's own: the title keeps its 737,855 directly backed
     // slots on a 1,000,000 heap and the indices past them are the pool's.
     // (The shader clamps to the heap-wide null slot, which does not help an
     // index that lands inside the pool: that wants a full remap of direct
@@ -6351,10 +6350,14 @@ mod tests {
     /// heap with 1,245,184 title descriptors.
     #[test]
     fn a_capped_heap_keeps_the_title_slots_it_backed() {
-        assert_eq!(dynamic_slots(1_245_184, PORTABLE_VIEWS), DYNAMIC);
-        assert_eq!(PORTABLE_VIEWS - dynamic_slots(1_245_184, PORTABLE_VIEWS), 737_856);
-        // (A host with the room past the title slots loses none of them.)
-        assert_eq!(dynamic_slots(1_245_184, 1_835_008), 589_824);
+        // The last heap entry is reserved as the null descriptor.
+        let portable_null = PORTABLE_VIEWS - 1;
+        let title = 1_245_184;
+        assert_eq!(dynamic_slots(title, portable_null), DYNAMIC);
+        assert_eq!(portable_null - dynamic_slots(title, portable_null), 737_855);
+        // A larger heap has enough room for the pool after all title slots.
+        let fitted_null = 1_835_008 - 1;
+        assert_eq!(dynamic_slots(title, fitted_null), 589_823);
     }
 
     #[test]
@@ -6489,5 +6492,3 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
 }
-
-
