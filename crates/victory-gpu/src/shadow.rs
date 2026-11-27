@@ -5460,8 +5460,55 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, false)
 }
+
+/// As [`find`] for a root shader resource view (a read-only ask without a
+/// length): outside title buffers its window goes on past the end of the
+/// address's 4 MiB cell into the next cell while that memory is committed
+/// ([`REACH_CELLS`]).
+///
+/// The console's root views have no size: a mesh shader's vertex fetch
+/// reads as far as the stream's layout record says (offsets of up to
+/// 32 MiB). A window cut at the cell's end made every read past it a zero:
+/// a character's texture coordinate stream that began 610,972 bytes into
+/// a view of 589,824 (its record 0x370000 into the cell) gave every vertex
+/// (0, 0), and the skin one texel of its maps (porcelain skin, captures
+/// 27/45/48 against 18/21; docs/runs/2026-11-27.md). The same record
+/// 0x170000 into its cell read right.
+pub(crate) fn find_reaching(address: u64) -> Option<Arc<Shadow>> {
+    lookup(address, 1, false, true)
+}
+
+/// How many 4 MiB cells a root shader resource view's window may take
+/// ([`find_reaching`]): its own and the next one by default;
+/// `VICTORY_ROOT_VIEW_CELLS` sets 1 (the cell alone, as before) to 8.
+fn reach_cells() -> u64 {
+    static CELLS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CELLS.get_or_init(|| {
+        std::env::var("VICTORY_ROOT_VIEW_CELLS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(REACH_CELLS, |n| n.clamp(1, 8))
+    })
+}
+
+/// The cells a root shader resource view's window takes by default.
+const REACH_CELLS: u64 = 2;
+
+/// The window of a root shader resource view in cell `cell`: its cell and
+/// the committed memory right after it, up to [`reach_cells`] cells, in
+/// whole [`REACH_STEP`]s. (Whole cells only was too strict: a stream that
+/// reads a few hundred KiB past its cell's end found the next cell not all
+/// committed and was cut at the end again, capture 57.)
+fn reaching(cell: u64) -> (u64, u64) {
+    let more = (reach_cells() - 1) * WINDOW;
+    let run = crate::texture::committed_run((cell + WINDOW) as *const u8, more as usize) as u64;
+    (cell, WINDOW + run / REACH_STEP * REACH_STEP)
+}
+
+/// What a root shader resource view's window grows by past its cell.
+const REACH_STEP: u64 = 64 << 10;
 
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
@@ -5485,7 +5532,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, false)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -5494,7 +5541,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, any: bool, reach: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5514,7 +5561,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, reach);
             }
         }
     }
@@ -5527,7 +5574,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, reach);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5807,9 +5854,13 @@ pub(crate) fn by_address(start: u64, len: u64, arena_writes: bool) -> Option<Arc
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = if unsized_ask && reach {
+        reaching(cell)
+    } else {
+        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+    };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -5828,7 +5879,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    if (reach || !(unsized_ask && tails())) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
             note(shadow);
@@ -5836,7 +5887,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = if unsized_ask && reach {
+        named
+    } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {
