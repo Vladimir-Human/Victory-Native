@@ -11,6 +11,7 @@ is on by default unless it is measured identical.
 |---|---|---|---|
 | `VICTORY_AMBIENT=<share>` / `constant:<level>` | puts an estimate of the indirect light where the title's ray-traced light is missing (`ambient.rs`) | it is light the title does not draw | removed from `scripts/play.ps1` defaults; with ray tracing on (`VICTORY_BVH_BUILDER=1`) it does not act anyway |
 | `VICTORY_AMBIENT_SETTLE` | how fast that estimate settles | only acts with the stand-in | follows `VICTORY_AMBIENT` |
+| `VICTORY_NAN_GUARD=1` | float colour exports of pixel programs: NaN made 0, ±infinity ±65504 (Neptune 25fbf69 via Scarlett); printed once when on | RDNA exports NaN and infinity as they are; the guard hides a wrong value made earlier (glowing eyes, white shots in a blended history) instead of finding it | a diagnostic only: if the picture changes with it, the NaN's source in the translation is the bug to fix |
 
 Without ray tracing, rooms lit only by bounced light are dark. That is what the title draws when
 its rays find nothing. The fix is the ray tracing (`VICTORY_BVH_BUILDER=1`), not added light.
