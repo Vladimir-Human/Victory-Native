@@ -2078,8 +2078,16 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // Measurement switches (2026-11-27, porcelain skin under study):
+    // `VICTORY_SWEEP_REPLACED=0` keeps the copies replaced by ones with more
+    // levels, `VICTORY_SWEEP_IDLE=0` the idle ones.
+    static PARTS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (replaced_go, idle_go) = *PARTS.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_none_or(|v| v != "0");
+        (on("VICTORY_SWEEP_REPLACED"), on("VICTORY_SWEEP_IDLE"))
+    });
     // Copies replaced by ones with more levels, as any let go.
-    {
+    if replaced_go {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, keep): (Vec<_>, Vec<_>) =
             replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
@@ -2088,6 +2096,9 @@ pub(crate) fn let_go_idle() {
         for (_, made) in gone {
             crate::host::retire(made);
         }
+    }
+    if !idle_go {
+        return;
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
