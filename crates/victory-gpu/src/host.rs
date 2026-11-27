@@ -9422,6 +9422,12 @@ impl Meter {
                          hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                     );
                 }
+                let [replaced, held] = [0, 1].map(|i| crate::resource::REPLACED_HELD[i].load(Ordering::Relaxed));
+                if replaced > 0 {
+                    tracing::info!(
+                        "host copies replaced by ones with more levels let go, since the start: {replaced}, {held} of them still held by something"
+                    );
+                }
                 let [noted, read_again, other] = [0, 1, 2].map(|i| crate::texture::SWEEP_SEEN[i].load(Ordering::Relaxed));
                 if noted > 0 {
                     tracing::info!(

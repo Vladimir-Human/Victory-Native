@@ -1339,6 +1339,10 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 #[cfg(windows)]
 static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec::new());
 
+/// Since the start: replaced host copies let go, and of them those still
+/// held by something else (measurement).
+pub(crate) static REPLACED_HELD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The larger levels of placed texture `r`, first viewed from level
 /// `first`, if the store has them (`crate::texstore`): the level the title's
 /// memory is read from, and the levels below it as the host lays them out.
@@ -2094,6 +2098,24 @@ pub(crate) fn let_go_idle() {
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
+            // Measurement (porcelain skin under study): whether anything
+            // still holds the copy let go here, unlike the idle ones below,
+            // which go only when nothing does.
+            let (host, _) = &made;
+            let (strong, com) = (std::sync::Arc::strong_count(host), crate::host::references(&host.texture));
+            REPLACED_HELD[0].fetch_add(1, Relaxed);
+            if strong > 1 || com > 1 {
+                let n = REPLACED_HELD[1].fetch_add(1, Relaxed);
+                if n < 200 {
+                    tracing::warn!(
+                        strong,
+                        com,
+                        bytes = host.bytes,
+                        base = host.base,
+                        "a host copy replaced by one with more levels is let go while something still holds it"
+                    );
+                }
+            }
             crate::host::retire(made);
         }
     }
